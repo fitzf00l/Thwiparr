@@ -1,23 +1,23 @@
-# Leafarr
+# Thwiparr
 
-Request ebooks and audiobooks. Hardcover (or Open Library if no Hardcover token is set) is the catalog. When Chaptarr is connected, an approved request is added and searched there. Without Chaptarr, Leafarr looks for a matching release on your indexers, sends it to your download client, and files the finished book into the matching library folder. Admins can approve requests first.
+Request comics. Thwiparr is the comics counterpart of [Leafarr](https://github.com/fitzf00l/leafarr). Comic Vine (or Open Library if no Comic Vine key is set) is the catalog. When Mylar is connected, an approved request is added and searched there. Without Mylar, Thwiparr looks for a matching release on your indexers, sends it to your download client, and files the finished comic into the library folder. Admins can approve requests first.
 
 ## What it does
 
-- Discover and search Hardcover: covers, authors, series, ratings, editions, ISBN, plus Want to Read and Currently Reading shelves
-- Open Library remains available when Hardcover is not configured
-- Connect to Chaptarr so approved ebook and audiobook requests are monitored and searched there
-- Request an ebook, an audiobook, or both for the same title
-- Request every book in a series or by an author, and watch an author for new books
-- Authors tab for author search, series pages, and watches
-- Pick language, format, publisher, and ISBN before requesting
+- Discover and search Comic Vine: covers, series, issues, publishers, writers, and artists
+- Open Library remains available when Comic Vine is not configured
+- Connect to Mylar so approved comic requests are monitored and searched there
+- Request a single issue, every issue in a series, or issues by a creator
+- Watch a series or creator for new issues
+- Creators tab for writer and artist search, series pages, and watches
+- Comic metadata: series, issue, volume, publisher, writer, and artist
 - Request with pending / downloading / available status
 - Admin approval, or auto-approve per user
-- Scores ebook releases on title, author, ISBN, format (EPUB preferred), language, and seeders
-- Scores audiobook releases on title, author, format (M4B preferred), unabridged, language, and seeders
-- Prowlarr and Newznab indexers (ebook categories `7020,7000`, audiobook categories `3030,3000`)
+- Scores comic releases on series, issue number, creator, publisher, format (CBZ preferred), language, and seeders
+- Comic formats: CBZ, CBR, CB7, and PDF
+- Prowlarr and Newznab indexers (comic categories `7030,7000`)
 - SABnzbd, NZBGet, qBittorrent, Transmission
-- Imports ebooks to the ebook library and audiobooks to the audiobook library as `Author/Title`, and writes `metadata.json` plus a cover
+- Imports comics to the library as `Series/Title`, and writes `metadata.json` plus a cover
 - Local accounts
 - Discord and ntfy notifications
 - One Node.js process, JSON files, no database
@@ -30,11 +30,11 @@ Request ebooks and audiobooks. Hardcover (or Open Library if no Hardcover token 
 ## Run
 
 ```bash
-cd leafarr
-DATA_DIR=./data LIBRARY_DIR=./library AUDIOBOOK_DIR=./audiobooks node server.mjs
+cd thwiparr
+DATA_DIR=./data LIBRARY_DIR=./comics node server.mjs
 ```
 
-Open `http://localhost:5058` and create the owner account.
+Open `http://localhost:5059` and create the owner account.
 
 ### Docker
 
@@ -42,19 +42,19 @@ Open `http://localhost:5058` and create the owner account.
 docker compose up -d --build
 ```
 
-Put downloads and the libraries on the same disk so torrents can be hardlinked.
+Put downloads and the library on the same disk so torrents can be hardlinked.
 
 ## First start
 
 1. Create the owner account.
-2. In **Settings**, add a Hardcover API token and connect Chaptarr. Prowlarr, indexers, and download clients are only needed when Chaptarr is off.
+2. In **Settings**, add a Comic Vine API key and connect Mylar. Prowlarr, indexers, and download clients are only needed when Mylar is off.
 3. Other people sign in with a local account.
 
-Ebook indexer categories are `7020` and `7000`. Audiobook categories are `3030` and `3000`. Add the broader Books category if a search finds nothing.
+Comic indexer categories are `7030` and `7000`. Add the broader Books category if a search finds nothing.
 
 ## Legal
 
-Leafarr is a search and automation tool. It does not host, index, or provide any content. You are responsible for complying with the laws of your country and the terms of the services you connect. Hardcover and Open Library are separate projects. Leafarr is not affiliated with them.
+Thwiparr is a search and automation tool. It does not host, index, or provide any content. You are responsible for complying with the laws of your country and the terms of the services you connect. Comic Vine, Open Library, and Mylar are separate projects. Thwiparr is not affiliated with them. Leafarr is the ebook and audiobook counterpart.
 
 ## License
 

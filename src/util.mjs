@@ -45,7 +45,7 @@ const unescapeLine = (s) => s.replace(/\\(\\|n)/g, (_, c) => (c === 'n' ? '\n' :
 export async function initLog(dataDir) {
   const dir = pathMod.join(dataDir, 'logs');
   await fsp.mkdir(dir, { recursive: true });
-  const file = pathMod.join(dir, 'leafarr.log');
+  const file = pathMod.join(dir, 'thwiparr.log');
   const old = [];
   for (const f of [file + '.1', file]) {
     const txt = await fsp.readFile(f, 'utf8').catch(() => '');
@@ -83,6 +83,22 @@ export const volumeOf = (t) => {
   if (!m) return null;
   const v = (m[1] || m[2] || m[3]).toLowerCase();
   return NUMBER_WORDS[v] ?? Number(v);
+};
+export const issueOf = (t) => {
+  const s = String(t || '');
+  const hash = s.match(/#\s*(\d+(?:\.\d+)?)/);
+  if (hash) return hash[1].replace(/^0+(?=\d)/, '');
+  const named = s.match(/\b(?:issue|no\.?|nr\.?)\s*0*(\d+(?:\.\d+)?)/i);
+  if (named) return named[1];
+  const padded = s.match(/\b0+(\d{1,4}(?:\.\d+)?)\b/);
+  if (padded) return padded[1];
+  const beforeFmt = s.match(/\b(\d{1,4}(?:\.\d+)?)\s*(?:\([^)]*\)\s*)?(?:cbz|cbr|cb7|pdf)\b/i);
+  if (beforeFmt && !/^(?:19|20)\d{2}$/.test(beforeFmt[1])) return beforeFmt[1].replace(/^0+(?=\d)/, '');
+  return null;
+};
+export const sameIssue = (a, b) => {
+  if (a == null || b == null || a === '' || b === '') return false;
+  return String(a).replace(/^0+(?=\d)/, '') === String(b).replace(/^0+(?=\d)/, '');
 };
 
 export const cleanTitle = (t) => String(t || '').replace(/\s*[([][^)\]]*[)\]]\s*/g, ' ').replace(/\s+/g, ' ').trim();

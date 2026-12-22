@@ -1,5 +1,6 @@
 data/
 library/
+comics/
 audiobooks/
 node_modules/
 *.log

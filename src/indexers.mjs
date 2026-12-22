@@ -1,7 +1,7 @@
-// Newznab / Prowlarr search and ebook / audiobook release scoring
+// Newznab / Prowlarr search and comic release scoring
 import { clientFor } from './downloads.mjs';
-import { mediaOf, state } from './store.mjs';
-import { cleanTitle, decodeXml, fetchJson, langName, log, norm, trimUrl, UserError, volumeOf, WORD_SEP } from './util.mjs';
+import { state } from './store.mjs';
+import { cleanTitle, decodeXml, fetchJson, issueOf, langName, log, norm, sameIssue, trimUrl, UserError } from './util.mjs';
 
 function parseNewznab(xml) {
   const items = [];
@@ -48,18 +48,17 @@ export async function testIndexer(ix) {
   const xml = await query(ix, { t: 'caps' });
   const cats = [...xml.matchAll(/<(?:sub)?cat(?:egory)?\s+id="(\d+)"\s+name="([^"]+)"/g)]
     .map((m) => ({ id: Number(m[1]), name: decodeXml(m[2]) }))
-    .filter((c) => (c.id >= 7000 && c.id < 8000) || (c.id >= 3000 && c.id < 4000));
-  await query(ix, { t: 'search', q: 'test', cat: ix.categories || '7020', limit: '1' });
+    .filter((c) => c.id >= 7000 && c.id < 8000);
+  await query(ix, { t: 'search', q: 'test', cat: ix.categories || '7030', limit: '1' });
   return { categories: cats };
 }
 
-function catsFor(conf, mediaType) {
-  if (mediaOf(mediaType) === 'audiobook') return conf.audioCategories || '3030,3000';
-  return conf.categories || '7020';
+function catsFor(conf) {
+  return conf.categories || '7030,7000';
 }
 
-async function searchIndexer(ix, q, mediaType) {
-  const xml = await query(ix, { t: 'search', q, cat: catsFor(ix, mediaType), limit: '100' });
+async function searchIndexer(ix, q) {
+  const xml = await query(ix, { t: 'search', q, cat: catsFor(ix), limit: '100' });
   return parseNewznab(xml).map((r) => ({ ...r, indexer: ix.name, indexerId: ix.id, protocol: r.seeders != null ? 'torrent' : 'usenet' }));
 }
 
@@ -81,13 +80,13 @@ function prowlarrGuid(r) {
   return `prowlarr:${r.indexerId}:${r.infoHash || ''}:${r.title || ''}:${Number(r.size) || 0}`;
 }
 
-async function searchProwlarr(q, mediaType) {
+async function searchProwlarr(q) {
   const conf = state.settings.prowlarr;
   const u = new URL(`${trimUrl(conf.url)}/api/v1/search`);
   u.searchParams.set('query', q);
   u.searchParams.set('type', 'search');
   u.searchParams.set('limit', '100');
-  for (const c of String(catsFor(conf, mediaType)).split(',').map((x) => x.trim()).filter(Boolean)) u.searchParams.append('categories', c);
+  for (const c of String(catsFor(conf)).split(',').map((x) => x.trim()).filter(Boolean)) u.searchParams.append('categories', c);
   const list = await fetchJson(u, { headers: prowlarrHeaders(conf) }, 150000)
     .catch((e) => {
       if (e?.name === 'TimeoutError') throw new UserError('prowlarr_timeout', { url: conf.url });
@@ -123,78 +122,68 @@ const LANG_TOKENS = {
   swedish: ['swedish', 'swe'],
   turkish: ['turkish', 'tur'],
 };
-const EBOOK_FORMATS = [
-  { id: 'epub', re: /\bepub\b/i, rank: 40 },
-  { id: 'azw3', re: /\bazw3\b/i, rank: 32 },
-  { id: 'azw', re: /\bazw\b/i, rank: 24 },
-  { id: 'mobi', re: /\bmobi\b/i, rank: 22 },
-  { id: 'fb2', re: /\bfb2\b/i, rank: 16 },
-  { id: 'pdf', re: /\bpdf\b/i, rank: 10 },
+const COMIC_FORMATS = [
+  { id: 'cbz', re: /\bcbz\b/i, rank: 40 },
+  { id: 'cbr', re: /\bcbr\b/i, rank: 32 },
+  { id: 'cb7', re: /\bcb7\b/i, rank: 24 },
+  { id: 'pdf', re: /\bpdf\b/i, rank: 12 },
 ];
-const AUDIO_FORMATS = [
-  { id: 'm4b', re: /\bm4b\b/i, rank: 40 },
-  { id: 'm4a', re: /\bm4a\b/i, rank: 28 },
-  { id: 'mp3', re: /\bmp3\b/i, rank: 24 },
-  { id: 'flac', re: /\bflac\b/i, rank: 20 },
-  { id: 'opus', re: /\bopus\b/i, rank: 16 },
-  { id: 'ogg', re: /\bogg\b/i, rank: 14 },
-  { id: 'aac', re: /\baac\b/i, rank: 12 },
-];
+const PACK = /\b(?:pack|batch|complete|collection|\d+\s*[-–]\s*\d+)\b/i;
 
 function titleHit(title, words) {
   const titleWords = norm(noApos(title)).split(' ').filter((w) => w.length > 1);
   return titleWords.filter((w) => words.has(w)).length / Math.max(1, titleWords.length);
 }
 
-export function detectFormat(name, mediaType = 'ebook') {
-  const list = mediaOf(mediaType) === 'audiobook' ? AUDIO_FORMATS : EBOOK_FORMATS;
-  return list.find((f) => f.re.test(name))?.id || '';
+export function detectFormat(name) {
+  return COMIC_FORMATS.find((f) => f.re.test(name))?.id || '';
 }
 
 export function scoreRelease(book, rel) {
-  const mediaType = mediaOf(book.mediaType);
   const n = norm(noApos(rel.title));
   const words = new Set(n.split(' '));
-  const hit = titleHit(cleanTitle(book.title), words);
+  const seriesTitle = book.series?.title || '';
+  const wantTitle = seriesTitle || cleanTitle(book.title);
+  const hit = Math.max(titleHit(wantTitle, words), titleHit(cleanTitle(book.title), words));
   const minus = [];
   const plus = [];
   let s = Math.round(hit * 60);
-  if (hit < 0.75) minus.push('title_mismatch');
+  if (hit < 0.6) minus.push('title_mismatch');
 
-  const wantVol = volumeOf(book.title);
-  const relVol = wantVol == null ? null : volumeOf(rel.title);
-  if (relVol != null && relVol !== wantVol) { s -= 50; minus.push('wrong_volume'); }
+  const wantIssue = book.issue || book.series?.seq || issueOf(book.title);
+  const relIssue = issueOf(rel.title);
+  if (wantIssue && relIssue && !sameIssue(wantIssue, relIssue) && !PACK.test(rel.title)) {
+    s -= 50;
+    minus.push('wrong_issue');
+  } else if (wantIssue && relIssue && sameIssue(wantIssue, relIssue)) {
+    s += 18;
+    plus.push('issue');
+  }
+  if (wantIssue && PACK.test(rel.title)) { s -= 12; minus.push('pack'); }
 
-  const authWords = (book.authors || []).flatMap((x) => norm(x).split(' ')).filter((w) => w.length > 2);
+  const people = [...(book.writers || []), ...(book.artists || []), ...(book.authors || [])];
+  const authWords = people.flatMap((x) => norm(x).split(' ')).filter((w) => w.length > 2);
   const authorHit = authWords.some((w) => words.has(w));
-  if (authorHit) { s += 20; plus.push('author'); }
-  const bookWords = norm(noApos(cleanTitle(book.title))).split(' ').filter((w) => w.length > 1 && !STOPWORDS.has(w));
+  if (authorHit) { s += 12; plus.push('creator'); }
+  const bookWords = norm(noApos(wantTitle)).split(' ').filter((w) => w.length > 1 && !STOPWORDS.has(w));
   const shortTitle = bookWords.length <= 2;
-  const authorMissing = authWords.length > 0 && !authorHit && (shortTitle || state.settings.general.requireAuthor === true);
+  const authorMissing = authWords.length > 0 && !authorHit && state.settings.general.requireAuthor === true;
   if (authorMissing) { s -= 20; minus.push('author_missing'); }
 
   const noise = new Set([
     ...STOPWORDS, ...authWords, ...Object.values(LANG_TOKENS).flat(),
-    'epub', 'azw3', 'azw', 'mobi', 'pdf', 'fb2', 'retail', 'ebook', 'kindle', 'digital',
-    'm4b', 'm4a', 'mp3', 'flac', 'ogg', 'opus', 'aac', 'audiobook', 'audible', 'audio',
-    'deluxe', 'edition', 'illustrated', 'unabridged', 'abridged', 'anniversary', 'reissue', 'reprint',
-    'narrated', 'narrator', 'read', 'by',
+    'cbz', 'cbr', 'cb7', 'pdf', 'comic', 'comics', 'digital', 'webrip', 'scan',
+    'retail', 'hybrid', 'fixed',
   ]);
   const extra = n.split(' ').filter((w) => w.length > 2 && !noise.has(w) && !bookWords.includes(w) && !/^\d+$/.test(w));
-  if (shortTitle && extra.length) { s -= 35; minus.push('extra_title'); }
+  if (shortTitle && extra.length > 2) { s -= 20; minus.push('extra_title'); }
 
-  const isbn = String(book.isbn || '').replace(/[^\dXx]/g, '');
-  if (isbn && String(rel.title).replace(/[^\dXx]/g, '').includes(isbn)) { s += 25; plus.push('isbn'); }
+  if (book.publisher && n.includes(norm(book.publisher))) { s += 8; plus.push('publisher'); }
 
-  const ebookFmt = EBOOK_FORMATS.find((f) => f.re.test(rel.title))?.id || '';
-  const audioFmt = AUDIO_FORMATS.find((f) => f.re.test(rel.title))?.id || '';
-  const fmt = mediaType === 'audiobook' ? audioFmt : ebookFmt;
-  if (mediaType === 'audiobook' && ebookFmt && !audioFmt) { s -= 40; minus.push('wrong_media'); }
-  if (mediaType === 'ebook' && audioFmt && !ebookFmt) { s -= 40; minus.push('wrong_media'); }
+  const fmt = COMIC_FORMATS.find((f) => f.re.test(rel.title))?.id || '';
+  if (/\b(epub|mobi|azw3|m4b|mp3|audiobook)\b/i.test(rel.title) && !fmt) { s -= 40; minus.push('wrong_media'); }
 
-  const preferred = mediaType === 'audiobook'
-    ? (state.settings.general.preferredAudioFormats || ['m4b', 'm4a', 'mp3', 'flac'])
-    : (state.settings.general.preferredFormats || ['epub', 'azw3', 'mobi', 'pdf']);
+  const preferred = state.settings.general.preferredFormats || ['cbz', 'cbr', 'cb7', 'pdf'];
   if (fmt) {
     const idx = preferred.indexOf(fmt);
     if (idx === 0) { s += 18; plus.push('format'); }
@@ -202,14 +191,8 @@ export function scoreRelease(book, rel) {
     else { s -= 8; minus.push('format'); }
   }
 
-  if (mediaType === 'audiobook') {
-    if (/\b(audiobook|audible)\b/i.test(rel.title)) { s += 8; plus.push('audiobook'); }
-    if (/\bunabridged\b/i.test(rel.title)) { s += 10; plus.push('unabridged'); }
-    else if (/\babridged\b/i.test(rel.title)) { s -= 20; minus.push('abridged'); }
-  } else {
-    if (/\bretail\b/i.test(rel.title)) { s += 8; plus.push('retail'); }
-    if (/\b(scan|ocr|scanned)\b/i.test(rel.title) && fmt === 'pdf') { s -= 12; minus.push('scan'); }
-  }
+  if (/\b(digital|webrip|empire)\b/i.test(rel.title)) { s += 6; plus.push('digital'); }
+  if (/\b(scan|c2c|ocr)\b/i.test(rel.title) && fmt === 'pdf') { s -= 8; minus.push('scan'); }
 
   const bookLang = langName(book.language || state.settings.general.contentLanguage || 'english');
   const named = Object.keys(LANG_TOKENS).filter((l) => LANG_TOKENS[l].some((t) => words.has(t)));
@@ -218,17 +201,14 @@ export function scoreRelease(book, rel) {
 
   if (rel.size) {
     const mb = rel.size / 1048576;
-    if (mediaType === 'audiobook') {
-      if (mb < 5) { s -= 30; minus.push('too_small'); }
-      else if (mb > 8000) { s -= 8; minus.push('too_large'); }
-    } else if (mb < 0.04) { s -= 30; minus.push('too_small'); }
-    else if (fmt !== 'pdf' && mb > 80) { s -= 8; minus.push('too_large'); }
+    if (mb < 0.2) { s -= 30; minus.push('too_small'); }
+    else if (mb > 800) { s -= 8; minus.push('too_large'); }
   }
   if (rel.protocol === 'torrent' && rel.seeders === 0) { s -= 40; minus.push('no_seeders'); }
   if (!clientFor(rel.protocol || 'usenet')) minus.push('no_client');
 
-  const ok = hit >= 0.75 && s >= 50 && !minus.includes('wrong_language') && !minus.includes('wrong_volume')
-    && !minus.includes('no_seeders') && !minus.includes('no_client') && !authorMissing && !minus.includes('extra_title')
+  const ok = hit >= 0.6 && s >= 50 && !minus.includes('wrong_language') && !minus.includes('wrong_issue')
+    && !minus.includes('no_seeders') && !minus.includes('no_client') && !authorMissing
     && !minus.includes('wrong_media');
   return { score: s, ok, minus, plus, format: fmt };
 }
@@ -236,40 +216,41 @@ export function scoreRelease(book, rel) {
 const ownIndexers = () => (state.settings.indexers || []).filter((i) => i.enabled && i.url && i.apiKey);
 
 export async function findReleases(book, term = '') {
-  const mediaType = mediaOf(book.mediaType);
-  const scored = { ...book, mediaType };
   const indexers = ownIndexers();
   const useProwlarr = prowlarrEnabled();
   if (!indexers.length && !useProwlarr) throw new UserError('indexer_not_configured');
   const queries = [];
   if (term) queries.push(term);
   else {
-    if (book.isbn) queries.push(String(book.isbn).replace(/[^\dXx]/g, ''));
-    const author = (book.authors || [])[0] || '';
-    queries.push(`${author} ${cleanTitle(book.title)}`.trim());
+    const series = book.series?.title || '';
+    const issue = book.issue || book.series?.seq || '';
+    const writer = (book.writers || book.authors || [])[0] || '';
+    if (series && issue) queries.push(`${series} ${issue}`);
+    if (series && issue) queries.push(`${series} #${issue}`);
     queries.push(cleanTitle(book.title));
-    if (mediaType === 'audiobook') queries.push(`${author} ${cleanTitle(book.title)} audiobook`.trim());
+    if (writer) queries.push(`${writer} ${cleanTitle(book.title)}`.trim());
+    if (book.isbn) queries.push(String(book.isbn).replace(/[^\dXx]/g, ''));
   }
   const seen = new Set();
   const found = [];
   const errors = [];
   for (const q of [...new Set(queries.filter(Boolean))]) {
     const jobs = [
-      ...indexers.map((ix) => searchIndexer(ix, q, mediaType).catch((e) => { errors.push(e.message); return []; })),
-      ...(useProwlarr ? [searchProwlarr(q, mediaType).catch((e) => { errors.push(e.message); return []; })] : []),
+      ...indexers.map((ix) => searchIndexer(ix, q).catch((e) => { errors.push(e.message); return []; })),
+      ...(useProwlarr ? [searchProwlarr(q).catch((e) => { errors.push(e.message); return []; })] : []),
     ];
     for (const list of await Promise.all(jobs)) {
       for (const r of list) {
         const key = r.guid || r.link;
         if (seen.has(key)) continue;
         seen.add(key);
-        found.push({ ...r, ...scoreRelease(scored, r) });
+        found.push({ ...r, ...scoreRelease(book, r) });
       }
     }
     if (found.some((r) => r.ok) && !term) break;
   }
   found.sort((a, b) => b.ok - a.ok || b.score - a.score || (b.seeders ?? 0) - (a.seeders ?? 0));
-  log(`Search "${book.title}" (${mediaType}): ${found.length} releases, ${found.filter((r) => r.ok).length} automatic`);
+  log(`Search "${book.title}" (comic): ${found.length} releases, ${found.filter((r) => r.ok).length} automatic`);
   if (!found.length && errors.length) throw new UserError('indexer_error', { name: errors[0] });
   return found.slice(0, 50);
 }

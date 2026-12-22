@@ -1,25 +1,23 @@
-// Request lifecycle: approve, download, import into the matching library folder
+// Request lifecycle: approve, download, import into the comic library folder
 import fs from 'node:fs/promises';
 import fss from 'node:fs';
 import path from 'node:path';
 import { applyEdition, authorBooks, getBook, seriesBooks } from './catalog.mjs';
-import { chaptarrAvailability, chaptarrBookState, chaptarrEnabled, fulfillInChaptarr } from './chaptarr.mjs';
+import { fulfillInMylar, mylarAvailability, mylarEnabled, mylarIssueState } from './mylar.mjs';
 import { clientStatus, startClientDownload } from './downloads.mjs';
 import { findReleases } from './indexers.mjs';
 import { currentTemplate, folderParts, libraryPath } from './naming.mjs';
 import { notify } from './notify.mjs';
-import { AUDIOBOOK_DIR, LIBRARY_DIR, libraryRoot, mediaOf, save, state } from './store.mjs';
+import { LIBRARY_DIR, mediaOf, save, state } from './store.mjs';
 import { can } from './auth.mjs';
 import { cleanTitle, firstAuthor, log, logWarn, norm, randomId, safeName, UserError } from './util.mjs';
 
 export const ACTIVE = ['downloading', 'processing'];
-const EBOOK_EXT = new Set(['.epub', '.azw3', '.azw', '.mobi', '.pdf', '.fb2', '.kepub']);
-const AUDIO_EXT = new Set(['.m4b', '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.aac']);
-const EBOOK_RANK = { '.epub': 5, '.azw3': 4, '.kepub': 4, '.azw': 3, '.mobi': 3, '.fb2': 2, '.pdf': 1 };
-const AUDIO_RANK = { '.m4b': 5, '.m4a': 4, '.mp3': 3, '.flac': 2, '.opus': 2, '.ogg': 1, '.aac': 1 };
+const COMIC_EXT = new Set(['.cbz', '.cbr', '.cb7', '.pdf']);
+const COMIC_RANK = { '.cbz': 5, '.cbr': 4, '.cb7': 3, '.pdf': 1 };
 
-const reqMedia = (r) => mediaOf(r?.mediaType || r?.book?.mediaType);
-const sameMedia = (r, bookId, mediaType) => r.bookId === bookId && reqMedia(r) === mediaOf(mediaType);
+const reqMedia = () => 'comic';
+const sameMedia = (r, bookId) => r.bookId === bookId;
 
 export function publicRequest(r) {
   const u = state.users.find((x) => x.id === r.requestedBy);
@@ -46,48 +44,43 @@ async function walkLibrary(dir, exts, out = []) {
   return out;
 }
 
-function itemFromPath(root, p, mediaType) {
+function itemFromPath(root, p) {
   const rel = path.relative(root, p);
   const parts = rel.split(path.sep);
   const fileTitle = path.basename(p, path.extname(p));
-  const author = parts.length >= 2 ? parts[0] : '';
-  const title = mediaType === 'audiobook' && parts.length >= 3 ? parts[1] : fileTitle;
+  const series = parts.length >= 2 ? parts[0] : '';
   return {
     path: p,
-    key: norm(cleanTitle(String(title).replace(/\s*\(\d{4}\)\s*$/, ''))),
-    author: norm(firstAuthor(author)),
-    title,
-    authorName: author,
-    mediaType,
+    key: norm(cleanTitle(String(fileTitle).replace(/\s*\(\d{4}\)\s*$/, ''))),
+    series: norm(series),
+    author: norm(firstAuthor(series)),
+    title: fileTitle,
+    authorName: series,
+    mediaType: 'comic',
   };
 }
 
-let libraryCache = { at: 0, ebook: [], audiobook: [] };
+let libraryCache = { at: 0, comic: [] };
 async function libraryItems() {
   if (Date.now() - libraryCache.at < 30e3) return libraryCache;
-  const ebookFiles = await walkLibrary(LIBRARY_DIR, EBOOK_EXT);
-  const audioFiles = await walkLibrary(AUDIOBOOK_DIR, AUDIO_EXT);
-  libraryCache = {
-    at: Date.now(),
-    ebook: ebookFiles.map((p) => itemFromPath(LIBRARY_DIR, p, 'ebook')),
-    audiobook: audioFiles.map((p) => itemFromPath(AUDIOBOOK_DIR, p, 'audiobook')),
-  };
+  const files = await walkLibrary(LIBRARY_DIR, COMIC_EXT);
+  libraryCache = { at: Date.now(), comic: files.map((p) => itemFromPath(LIBRARY_DIR, p)) };
   return libraryCache;
 }
 
 function inLibrary(items, book) {
   const key = norm(cleanTitle(book.title));
-  for (const name of book.authors || []) {
-    const author = norm(firstAuthor(name));
-    if (items.some((i) => (i.key === key || i.key.includes(key) || key.includes(i.key)) && (!author || !i.author || i.author === author))) {
-      return true;
-    }
-  }
-  return !(book.authors || []).length && items.some((i) => i.key === key);
+  const series = norm(book.series?.title || '');
+  return items.some((i) => {
+    const titleHit = i.key === key || i.key.includes(key) || key.includes(i.key);
+    if (!titleHit) return false;
+    if (series && i.series && series !== i.series && !i.series.includes(series) && !series.includes(i.series)) return false;
+    return true;
+  });
 }
 
-function requestStatus(bookId, mediaType) {
-  const req = state.requests.find((r) => sameMedia(r, bookId, mediaType) && r.status !== 'declined');
+function requestStatus(bookId) {
+  const req = state.requests.find((r) => sameMedia(r, bookId) && r.status !== 'declined');
   if (!req) return null;
   return { state: req.status, progress: req.progress || 0, requestId: req.id };
 }
@@ -95,18 +88,13 @@ function requestStatus(bookId, mediaType) {
 export async function statusResolver() {
   const items = await libraryItems();
   return (book) => {
-    const ebook = inLibrary(items.ebook, book) ? { state: 'available' } : requestStatus(book.id, 'ebook');
-    const audiobook = inLibrary(items.audiobook, book) ? { state: 'available' } : requestStatus(book.id, 'audiobook');
-    const stateName = ebook?.state === 'available' || audiobook?.state === 'available'
-      ? 'available'
-      : ebook?.state || audiobook?.state || null;
-    if (!stateName && !ebook && !audiobook) return null;
+    const comic = inLibrary(items.comic, book) ? { state: 'available' } : requestStatus(book.id);
+    if (!comic) return null;
     return {
-      state: stateName,
-      progress: ebook?.progress || audiobook?.progress || 0,
-      requestId: ebook?.requestId || audiobook?.requestId,
-      ebook,
-      audiobook,
+      state: comic.state,
+      progress: comic.progress || 0,
+      requestId: comic.requestId,
+      comic,
     };
   };
 }
@@ -119,21 +107,19 @@ function touch(r, patch) {
   Object.assign(r, patch, { updatedAt: new Date().toISOString() });
 }
 
-const mediaList = (v) => (String(v || '').toLowerCase() === 'both' ? ['ebook', 'audiobook'] : [mediaOf(v)]);
-
 let grabChain = Promise.resolve();
 function enqueueGrab(req) {
   grabChain = grabChain.then(() => grab(req)).catch((e) => fail(req, e));
 }
 
-async function createRequestForBook(user, book, mediaType, { quiet = false, queued = false } = {}) {
-  const media = mediaOf(mediaType);
+async function createRequestForBook(user, book, { quiet = false, queued = false } = {}) {
+  const media = mediaOf();
   const full = { ...book, mediaType: media };
   const st = await statusResolver();
   const existing = st(full);
-  const remote = chaptarrEnabled() ? await chaptarrAvailability(full) : null;
-  if (existing?.[media]?.state === 'available' || remote?.[media]) throw new UserError('already_available');
-  if (state.requests.some((r) => sameMedia(r, full.id, media) && !['declined', 'failed'].includes(r.status))) throw new UserError('already_requested');
+  const remote = mylarEnabled() ? await mylarAvailability(full) : null;
+  if (existing?.comic?.state === 'available' || remote?.comic) throw new UserError('already_available');
+  if (state.requests.some((r) => sameMedia(r, full.id) && !['declined', 'failed'].includes(r.status))) throw new UserError('already_requested');
   const req = {
     id: randomId(5), bookId: full.id, book: full, editionId: full.editionId || '', mediaType: media,
     status: can(user, 'autoApprove') ? 'searching' : 'pending',
@@ -141,8 +127,7 @@ async function createRequestForBook(user, book, mediaType, { quiet = false, queu
   };
   state.requests.push(req);
   await save.requests();
-  const kind = media === 'audiobook' ? 'audiobook' : 'ebook';
-  if (!quiet && req.status === 'pending') await notify('pending', { title: full.title, body: `${user.username} requested the ${kind} of ${full.title}`, cover: full.cover });
+  if (!quiet && req.status === 'pending') await notify('pending', { title: full.title, body: `${user.username} requested ${full.title}`, cover: full.cover });
   if (req.status === 'searching') {
     if (queued) enqueueGrab(req);
     else queueMicrotask(() => grab(req).catch((e) => fail(req, e)));
@@ -150,65 +135,69 @@ async function createRequestForBook(user, book, mediaType, { quiet = false, queu
   return req;
 }
 
-export async function createRequest(user, bookId, editionId, mediaType = 'ebook') {
+export async function createRequest(user, bookId, editionId) {
   if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
   const book = applyEdition(await bookFor(bookId), editionId);
-  return createRequestForBook(user, book, mediaType);
+  return createRequestForBook(user, book);
 }
 
-export async function createBulkRequests(user, books, mediaType = 'ebook') {
+export async function createBulkRequests(user, books) {
   if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
   const created = [];
   const skipped = [];
   for (const book of books || []) {
-    for (const media of mediaList(mediaType)) {
-      try {
-        created.push(await createRequestForBook(user, book, media, { quiet: true, queued: true }));
-      } catch (e) {
-        if (e.code === 'already_available' || e.code === 'already_requested') skipped.push({ bookId: book.id, mediaType: media, reason: e.code });
-        else throw e;
-      }
+    try {
+      created.push(await createRequestForBook(user, book, { quiet: true, queued: true }));
+    } catch (e) {
+      if (e.code === 'already_available' || e.code === 'already_requested') skipped.push({ bookId: book.id, mediaType: 'comic', reason: e.code });
+      else throw e;
     }
   }
   if (created.length) {
     const pending = created.filter((r) => r.status === 'pending').length;
     await notify(pending ? 'pending' : 'approved', {
       title: created[0].book.title,
-      body: `${user.username} requested ${created.length} book${created.length === 1 ? '' : 's'}`,
+      body: `${user.username} requested ${created.length} issue${created.length === 1 ? '' : 's'}`,
       cover: created[0].book.cover,
     });
   }
   return { created: created.length, skipped: skipped.length, requests: created.map(publicRequest) };
 }
 
-export async function requestAuthorBooks(user, authorId, mediaType = 'ebook') {
+export async function requestAuthorBooks(user, authorId) {
   const books = await authorBooks(authorId, { limit: 200 });
   if (!books.length) throw new UserError('invalid_author');
-  return createBulkRequests(user, books, mediaType);
+  return createBulkRequests(user, books);
 }
 
-export async function requestSeriesBooks(user, seriesId, mediaType = 'ebook') {
+export async function requestSeriesBooks(user, seriesId) {
   const books = await seriesBooks(seriesId, { limit: 80 });
   if (!books.length) throw new UserError('invalid_series');
-  return createBulkRequests(user, books, mediaType);
+  return createBulkRequests(user, books);
 }
 
 export function publicWatch(w) {
   const u = state.users.find((x) => x.id === w.requestedBy);
   return {
-    id: w.id, authorId: w.authorId, authorName: w.authorName, mediaTypes: w.mediaTypes || ['ebook'],
+    id: w.id, authorId: w.authorId || '', seriesId: w.seriesId || '',
+    authorName: w.authorName || w.seriesName || '', seriesName: w.seriesName || '',
+    kind: w.kind || (w.seriesId ? 'series' : 'creator'),
+    mediaTypes: ['comic'],
     createdAt: w.createdAt, lastCheck: w.lastCheck || null, knownCount: (w.knownBookIds || []).length,
     requestedBy: u ? { id: u.id, username: u.username } : null,
   };
 }
 
-export async function watchAuthor(user, author, mediaType = 'ebook') {
+async function knownIssues(watch) {
+  if (watch.kind === 'series' || watch.seriesId) return seriesBooks(watch.seriesId, { limit: 80 });
+  return authorBooks(watch.authorId, { limit: 200 });
+}
+
+export async function watchAuthor(user, author) {
   if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
-  const mediaTypes = mediaList(mediaType);
   const existing = state.watches.find((w) => w.authorId === author.foreignId && w.requestedBy === user.id);
   const books = await authorBooks(author.foreignId, { limit: 200 });
   if (existing) {
-    existing.mediaTypes = mediaTypes;
     existing.authorName = author.name;
     existing.knownBookIds = [...new Set([...(existing.knownBookIds || []), ...books.map((b) => b.id)])];
     existing.updatedAt = new Date().toISOString();
@@ -216,7 +205,27 @@ export async function watchAuthor(user, author, mediaType = 'ebook') {
     return publicWatch(existing);
   }
   const watch = {
-    id: randomId(5), authorId: author.foreignId, authorName: author.name, mediaTypes,
+    id: randomId(5), kind: 'creator', authorId: author.foreignId, authorName: author.name,
+    requestedBy: user.id, createdAt: new Date().toISOString(), knownBookIds: books.map((b) => b.id), lastCheck: Date.now(),
+  };
+  state.watches.push(watch);
+  await save.watches();
+  return publicWatch(watch);
+}
+
+export async function watchSeries(user, series) {
+  if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
+  const existing = state.watches.find((w) => w.seriesId === series.id && w.requestedBy === user.id);
+  const books = await seriesBooks(series.id, { limit: 80 });
+  if (existing) {
+    existing.seriesName = series.name;
+    existing.knownBookIds = [...new Set([...(existing.knownBookIds || []), ...books.map((b) => b.id)])];
+    existing.updatedAt = new Date().toISOString();
+    await save.watches();
+    return publicWatch(existing);
+  }
+  const watch = {
+    id: randomId(5), kind: 'series', seriesId: series.id, seriesName: series.name, authorName: series.name,
     requestedBy: user.id, createdAt: new Date().toISOString(), knownBookIds: books.map((b) => b.id), lastCheck: Date.now(),
   };
   state.watches.push(watch);
@@ -225,7 +234,7 @@ export async function watchAuthor(user, author, mediaType = 'ebook') {
 }
 
 export async function unwatchAuthor(user, id) {
-  const watch = state.watches.find((w) => w.id === id || w.authorId === id);
+  const watch = state.watches.find((w) => w.id === id || w.authorId === id || w.seriesId === id);
   if (!watch) throw new UserError('not_found', {}, 404);
   if (watch.requestedBy !== user.id && user.role !== 'admin') throw new UserError('forbidden', {}, 403);
   state.watches = state.watches.filter((w) => w.id !== watch.id);
@@ -238,26 +247,25 @@ export async function pollWatches() {
   if (watching) return;
   watching = true;
   try {
-  for (const watch of state.watches) {
-    const user = state.users.find((u) => u.id === watch.requestedBy && !u.disabled);
-    if (!user || !can(user, 'request')) continue;
-    try {
-      const books = await authorBooks(watch.authorId, { limit: 200 });
-      const known = new Set(watch.knownBookIds || []);
-      const fresh = books.filter((b) => !known.has(b.id));
-      if (fresh.length) {
-        for (const media of watch.mediaTypes || ['ebook']) {
-          await createBulkRequests(user, fresh, media);
+    for (const watch of state.watches) {
+      const user = state.users.find((u) => u.id === watch.requestedBy && !u.disabled);
+      if (!user || !can(user, 'request')) continue;
+      const label = watch.seriesName || watch.authorName;
+      try {
+        const books = await knownIssues(watch);
+        const known = new Set(watch.knownBookIds || []);
+        const fresh = books.filter((b) => !known.has(b.id));
+        if (fresh.length) {
+          await createBulkRequests(user, fresh);
+          log(`Watch ${label}: ${fresh.length} new issue${fresh.length === 1 ? '' : 's'}`);
         }
-        log(`Author watch ${watch.authorName}: ${fresh.length} new book${fresh.length === 1 ? '' : 's'}`);
+        watch.knownBookIds = [...new Set([...(watch.knownBookIds || []), ...books.map((b) => b.id)])];
+        watch.lastCheck = Date.now();
+        await save.watches();
+      } catch (e) {
+        logWarn(`Watch ${label}:`, e.code || e.message);
       }
-      watch.knownBookIds = [...new Set([...(watch.knownBookIds || []), ...books.map((b) => b.id)])];
-      watch.lastCheck = Date.now();
-      await save.watches();
-    } catch (e) {
-      logWarn(`Author watch ${watch.authorName}:`, e.code || e.message);
     }
-  }
   } finally {
     watching = false;
   }
@@ -266,15 +274,24 @@ export async function pollWatches() {
 export async function createManualRequest(user, body) {
   if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
   const title = String(body.title || '').trim();
-  const author = String(body.author || '').trim();
-  if (!title) throw new UserError('invalid_request');
-  const media = mediaOf(body.mediaType);
+  const writer = String(body.author || body.writer || '').trim();
+  const series = String(body.series || '').trim();
+  const issue = String(body.issue || '').trim();
+  if (!title && !(series && issue)) throw new UserError('invalid_request');
   const book = {
-    id: `manual-${randomId(4)}`, title, authors: author ? [author] : [], isbn: String(body.isbn || '').trim(),
-    language: body.language || state.settings.general.contentLanguage, cover: '', description: '', editions: [], manual: true, mediaType: media,
+    id: `manual-${randomId(4)}`,
+    title: title || `${series} #${issue}`,
+    authors: writer ? [writer] : [],
+    writers: writer ? [writer] : [],
+    artists: body.artist ? [String(body.artist).trim()] : [],
+    isbn: String(body.isbn || '').trim(),
+    language: body.language || state.settings.general.contentLanguage,
+    cover: '', description: '', editions: [], manual: true, mediaType: 'comic',
+    series: series ? { title: series, seq: issue } : null,
+    issue, publisher: String(body.publisher || '').trim(), volume: String(body.volume || '').trim(),
   };
   const req = {
-    id: randomId(5), bookId: book.id, book, mediaType: media, status: can(user, 'autoApprove') ? 'searching' : 'pending',
+    id: randomId(5), bookId: book.id, book, mediaType: 'comic', status: can(user, 'autoApprove') ? 'searching' : 'pending',
     requestedBy: user.id, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), manual: true,
   };
   state.requests.push(req);
@@ -285,7 +302,14 @@ export async function createManualRequest(user, body) {
 
 export async function searchManual(user, body) {
   if (!can(user, 'manageRequests') && !can(user, 'request')) throw new UserError('forbidden', {}, 403);
-  const book = { title: body.title, authors: body.author ? [body.author] : [], isbn: body.isbn || '', language: body.language, mediaType: mediaOf(body.mediaType) };
+  const book = {
+    title: body.title || `${body.series || ''} #${body.issue || ''}`.trim(),
+    authors: body.author || body.writer ? [body.author || body.writer] : [],
+    writers: body.writer || body.author ? [body.writer || body.author] : [],
+    isbn: body.isbn || '', language: body.language, mediaType: 'comic',
+    series: body.series ? { title: body.series, seq: body.issue || '' } : null,
+    issue: body.issue || '', publisher: body.publisher || '',
+  };
   const rel = await findReleases(book, body.q || '');
   return rel.map(({ link, ...r }) => r);
 }
@@ -297,30 +321,29 @@ async function fail(req, e) {
   await notify('failed', { title: req.book.title, body: e.message || e.code, cover: req.book.cover });
 }
 
-async function grabChaptarr(req) {
+async function grabMylar(req) {
   touch(req, { status: 'searching', progress: 0, message: null });
   await save.requests();
-  const result = await fulfillInChaptarr(req.book, reqMedia(req));
-  req.chaptarr = { bookId: result.bookId, authorId: result.authorId || 0 };
+  const result = await fulfillInMylar(req.book);
+  req.mylar = { issueId: result.issueId, volumeId: result.volumeId };
   if (result.available) {
     touch(req, { status: 'available', progress: 100, message: null });
     await save.requests();
-    const ready = reqMedia(req) === 'audiobook' ? 'is ready to listen' : 'is ready to read';
-    await notify('available', { title: req.book.title, body: `${req.book.title} ${ready}`, cover: req.book.cover });
-    log(`Chaptarr already has ${reqMedia(req)} ${req.book.title}`);
+    await notify('available', { title: req.book.title, body: `${req.book.title} is ready to read`, cover: req.book.cover });
+    log(`Mylar already has ${req.book.title}`);
     return req;
   }
   touch(req, { status: 'searching', lastSearch: Date.now(), message: null });
   await save.requests();
-  log(`Sent ${reqMedia(req)} ${req.book.title} to Chaptarr as book ${result.bookId}`);
+  log(`Sent ${req.book.title} to Mylar as issue ${result.issueId}`);
   return req;
 }
 
 async function grab(req, guid) {
-  if (chaptarrEnabled() && !guid) return grabChaptarr(req);
+  if (mylarEnabled() && !guid) return grabMylar(req);
   touch(req, { status: 'searching', progress: 0, message: null });
   await save.requests();
-  const book = { ...req.book, mediaType: reqMedia(req) };
+  const book = { ...req.book, mediaType: 'comic' };
   const releases = await findReleases(book, req.searchTerm || '');
   const pick = guid ? releases.find((r) => r.guid === guid) : releases.find((r) => r.ok);
   if (!pick) {
@@ -334,7 +357,7 @@ async function grab(req, guid) {
     release: { title: pick.title, size: pick.size, indexer: pick.indexer, protocol: pick.protocol, format: pick.format, guid: pick.guid },
   });
   await save.requests();
-  log(`Downloading ${reqMedia(req)} ${req.book.title} from ${pick.indexer}: ${pick.title}`);
+  log(`Downloading ${req.book.title} from ${pick.indexer}: ${pick.title}`);
   return req;
 }
 
@@ -357,13 +380,12 @@ export async function declineRequest(user, id) {
   return req;
 }
 
-export async function requestWithRelease(user, bookId, guid, q, mediaType = 'ebook') {
-  const media = mediaOf(mediaType);
-  let req = state.requests.find((r) => sameMedia(r, bookId, media) && r.status !== 'declined');
+export async function requestWithRelease(user, bookId, guid, q) {
+  let req = state.requests.find((r) => sameMedia(r, bookId) && r.status !== 'declined');
   if (!req) {
-    const book = { ...(await bookFor(bookId)), mediaType: media };
+    const book = { ...(await bookFor(bookId)), mediaType: 'comic' };
     req = {
-      id: randomId(5), bookId: book.id, book, mediaType: media, status: 'searching', searchTerm: q || '',
+      id: randomId(5), bookId: book.id, book, mediaType: 'comic', status: 'searching', searchTerm: q || '',
       requestedBy: user.id, decidedBy: user.id, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     };
     state.requests.push(req);
@@ -404,14 +426,17 @@ async function placeFile(src, dest, keep) {
   }
 }
 
-async function writeSidecar(dir, book, user, mediaType) {
+async function writeSidecar(dir, book, user) {
   const meta = {
-    title: book.title, authors: book.authors || [], isbn: book.isbn || '', language: book.language || '',
+    title: book.title, series: book.series?.title || '', issue: book.issue || book.series?.seq || '',
+    volume: book.volume || '', publisher: book.publisher || '',
+    writers: book.writers || book.authors || [], artists: book.artists || [],
+    authors: book.authors || [], isbn: book.isbn || '', language: book.language || '',
     year: book.year || '', description: book.description || '', subjects: book.subjects || [],
     catalogId: book.manual ? '' : book.id,
     openLibraryId: String(book.id || '').startsWith('OL') ? book.id : '',
-    hardcoverId: String(book.id || '').startsWith('HC') ? book.id : '',
-    mediaType,
+    comicvineId: String(book.id || '').startsWith('CVI') ? book.id : '',
+    mediaType: 'comic',
     requestedBy: user?.username || '',
   };
   await fs.writeFile(path.join(dir, 'metadata.json'), JSON.stringify(meta, null, 2));
@@ -423,10 +448,10 @@ async function writeSidecar(dir, book, user, mediaType) {
   }
 }
 
-async function importEbook(req, src, keep) {
-  const files = await collectFiles(src, EBOOK_EXT);
-  if (!files.length) throw new UserError('no_ebook_files');
-  files.sort((a, b) => (EBOOK_RANK[path.extname(b).toLowerCase()] || 0) - (EBOOK_RANK[path.extname(a).toLowerCase()] || 0));
+async function importComic(req, src, keep) {
+  const files = await collectFiles(src, COMIC_EXT);
+  if (!files.length) throw new UserError('no_comic_files');
+  files.sort((a, b) => (COMIC_RANK[path.extname(b).toLowerCase()] || 0) - (COMIC_RANK[path.extname(a).toLowerCase()] || 0));
   const best = files[0];
   const destDir = libraryPath(LIBRARY_DIR, folderParts(currentTemplate(state.settings), req.book));
   const ext = path.extname(best).toLowerCase();
@@ -439,67 +464,39 @@ async function importEbook(req, src, keep) {
   return dest;
 }
 
-async function importAudiobook(req, src, keep) {
-  const files = await collectFiles(src, AUDIO_EXT);
-  if (!files.length) throw new UserError('no_audiobook_files');
-  files.sort((a, b) => (AUDIO_RANK[path.extname(b).toLowerCase()] || 0) - (AUDIO_RANK[path.extname(a).toLowerCase()] || 0)
-    || a.localeCompare(b));
-  const destDir = libraryPath(AUDIOBOOK_DIR, folderParts(currentTemplate(state.settings), req.book));
-  const existing = await collectFiles(destDir, AUDIO_EXT);
-  if (existing.length) {
-    logWarn(`${destDir} already has audiobook files, keeping the library copy`);
-    return destDir;
-  }
-  const author = firstAuthor((req.book.authors || [])[0]) || 'Unknown';
-  const title = cleanTitle(req.book.title) || req.book.title;
-  if (files.length === 1) {
-    const ext = path.extname(files[0]).toLowerCase();
-    const dest = path.join(destDir, `${safeName(`${author} - ${title}`)}${ext}`);
-    await placeFile(files[0], dest, keep);
-    return dest;
-  }
-  for (const file of files) {
-    await placeFile(file, path.join(destDir, path.basename(file)), keep);
-  }
-  return destDir;
-}
-
 async function importDownload(req, src, keep) {
   touch(req, { status: 'processing', progress: 100 });
   await save.requests();
-  const media = reqMedia(req);
-  const dest = media === 'audiobook' ? await importAudiobook(req, src, keep) : await importEbook(req, src, keep);
-  const destDir = libraryPath(libraryRoot(media), folderParts(currentTemplate(state.settings), req.book));
+  const dest = await importComic(req, src, keep);
+  const destDir = libraryPath(LIBRARY_DIR, folderParts(currentTemplate(state.settings), req.book));
   const user = state.users.find((u) => u.id === req.requestedBy);
-  await writeSidecar(destDir, req.book, user, media);
+  await writeSidecar(destDir, req.book, user);
   libraryCache.at = 0;
   touch(req, { status: 'available', path: dest, message: null });
   await save.requests();
-  const ready = media === 'audiobook' ? 'is ready to listen' : 'is ready to read';
-  await notify('available', { title: req.book.title, body: `${req.book.title} ${ready}`, cover: req.book.cover });
-  log(`Imported ${media} ${req.book.title} → ${dest}`);
+  await notify('available', { title: req.book.title, body: `${req.book.title} is ready to read`, cover: req.book.cover });
+  log(`Imported comic ${req.book.title} → ${dest}`);
 }
 
 export async function poll() {
   const stallMs = (Number(state.settings.general.stallHours) || 6) * 3600e3;
-  if (chaptarrEnabled()) {
-    for (const req of state.requests.filter((r) => r.chaptarr?.bookId && ['searching', 'downloading', 'processing'].includes(r.status))) {
+  if (mylarEnabled()) {
+    for (const req of state.requests.filter((r) => r.mylar?.issueId && ['searching', 'downloading', 'processing'].includes(r.status))) {
       try {
-        const st = await chaptarrBookState(req.chaptarr.bookId);
+        const st = await mylarIssueState(req.mylar.issueId);
         if (st.state === 'available') {
           libraryCache.at = 0;
           touch(req, { status: 'available', progress: 100, message: null, release: st.release || req.release || null });
           await save.requests();
-          const ready = reqMedia(req) === 'audiobook' ? 'is ready to listen' : 'is ready to read';
-          await notify('available', { title: req.book.title, body: `${req.book.title} ${ready}`, cover: req.book.cover });
+          await notify('available', { title: req.book.title, body: `${req.book.title} is ready to read`, cover: req.book.cover });
         } else if (st.state === 'failed') {
-          await fail(req, { code: 'failed', message: st.message || 'Chaptarr download failed' });
+          await fail(req, { code: 'failed', message: st.message || 'Mylar download failed' });
         } else if (st.state !== req.status || (st.progress || 0) !== (req.progress || 0)) {
           touch(req, { status: st.state, progress: st.progress || 0, eta: st.eta || '', release: st.release || req.release || null });
           await save.requests();
         }
       } catch (e) {
-        logWarn(`Chaptarr poll ${req.book.title}:`, e.params?.message || e.code || e.message);
+        logWarn(`Mylar poll ${req.book.title}:`, e.params?.message || e.code || e.message);
       }
     }
   }
@@ -524,11 +521,11 @@ export async function poll() {
     }
   }
   if (state.watches.some((w) => Date.now() - (w.lastCheck || 0) > 30 * 60e3)) {
-    pollWatches().catch((e) => logWarn('Author watches:', e.message));
+    pollWatches().catch((e) => logWarn('Watches:', e.message));
   }
   const retryH = Number(state.settings.general.retryHours) || 0;
   if (retryH > 0) {
-    for (const req of state.requests.filter((r) => r.status === 'not_found' || (chaptarrEnabled() && r.chaptarr?.bookId && r.status === 'searching'))) {
+    for (const req of state.requests.filter((r) => r.status === 'not_found' || (mylarEnabled() && r.mylar?.issueId && r.status === 'searching'))) {
       if (Date.now() - (req.lastSearch || 0) < retryH * 3600e3) continue;
       grab(req).catch((e) => fail(req, e));
     }

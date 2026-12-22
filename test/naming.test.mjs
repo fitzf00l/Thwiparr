@@ -3,13 +3,21 @@ import assert from 'node:assert/strict';
 import { folderParts, parseFolderTemplate } from '../src/naming.mjs';
 import { hashPassword, verifyPassword } from '../src/auth.mjs';
 
-test('default template files a book under author and title', () => {
-  const parts = folderParts('{author}/{title}', { authors: ['Frank Herbert'], title: 'Dune' });
-  assert.deepEqual(parts, ['Frank Herbert', 'Dune']);
+test('default template files a comic under series and title', () => {
+  const parts = folderParts('{series}/{title}', { writers: ['Stan Lee'], title: 'The Amazing Spider-Man #1', series: { title: 'The Amazing Spider-Man' } });
+  assert.deepEqual(parts, ['The Amazing Spider-Man', 'The Amazing Spider-Man #1']);
+});
+
+test('template can use issue and publisher tokens', () => {
+  const parsed = parseFolderTemplate('{publisher}/{series}/{issue} {title}');
+  const parts = folderParts(parsed, {
+    title: 'Saga #1', series: { title: 'Saga' }, issue: '1', publisher: 'Image', writers: ['Brian K. Vaughan'],
+  });
+  assert.deepEqual(parts, ['Image', 'Saga', '1 Saga #1']);
 });
 
 test('template must end with the title folder', () => {
-  assert.throws(() => parseFolderTemplate('{author}'), /folder_template_title/);
+  assert.throws(() => parseFolderTemplate('{series}'), /folder_template_title/);
 });
 
 test('password hashes verify and reject the wrong password', () => {

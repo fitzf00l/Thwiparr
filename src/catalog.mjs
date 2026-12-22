@@ -1,50 +1,42 @@
-// Catalog facade: Hardcover when configured, otherwise Open Library
+// Catalog facade: Comic Vine when configured, otherwise Open Library comics
 import { state } from './store.mjs';
 import { cached, fetchJson, langName, stripHtml } from './util.mjs';
-import * as hardcover from './hardcover.mjs';
+import * as comicvine from './comicvine.mjs';
 
-export const validBookId = (id) => /^(OL\d+W|HC\d+)$/.test(String(id || ''));
-export const validAuthorId = (id) => /^(OL\d+A|HC\d+)$/.test(String(id || ''));
-export const validSeriesId = (id) => /^HC\d+$/.test(String(id || ''));
-export const catalogName = () => (hardcover.hardcoverEnabled() ? 'Hardcover' : 'Open Library');
+export const validBookId = (id) => /^(OL\d+W|CVI\d+)$/.test(String(id || ''));
+export const validAuthorId = (id) => /^(OL\d+A|CVP\d+)$/.test(String(id || ''));
+export const validSeriesId = (id) => /^CVV\d+$/.test(String(id || ''));
+export const catalogName = () => (comicvine.comicvineEnabled() ? 'Comic Vine' : 'Open Library');
+export const GENRES = comicvine.GENRES;
 
 const OL = 'https://openlibrary.org';
-const UA = { 'User-Agent': 'Leafarr/0.4 (book request manager; +https://openlibrary.org)' };
-const SEARCH_FIELDS = 'key,title,author_name,author_key,cover_i,first_publish_year,isbn,language,series_name,series_position,number_of_pages_median,subject';
-
-export const GENRES = [
-  { id: 'fantasy', name: 'Fantasy' },
-  { id: 'science_fiction', name: 'Science fiction' },
-  { id: 'mystery_and_detective_stories', name: 'Mystery' },
-  { id: 'romance', name: 'Romance' },
-  { id: 'thriller', name: 'Thriller' },
-  { id: 'horror', name: 'Horror' },
-  { id: 'history', name: 'History' },
-  { id: 'biography', name: 'Biography' },
-  { id: 'young_adult_fiction', name: 'Young adult' },
-  { id: 'children', name: 'Children' },
-  { id: 'poetry', name: 'Poetry' },
-  { id: 'philosophy', name: 'Philosophy' },
-  { id: 'cooking', name: 'Cooking' },
-  { id: 'travel', name: 'Travel' },
-];
+const UA = { 'User-Agent': 'Thwiparr/0.1 (comic request manager; +https://openlibrary.org)' };
+const SEARCH_FIELDS = 'key,title,author_name,author_key,cover_i,first_publish_year,isbn,language,series_name,series_position,number_of_pages_median,subject,publisher';
 
 const workId = (key) => String(key || '').replace(/^\/works\//, '').replace(/\/$/, '');
 const coverUrl = (id, size = 'M') => (id ? `https://covers.openlibrary.org/b/id/${id}-${size}.jpg` : '');
+const comicish = (subjects, title) => /comic|graphic novel|manga|superhero/i.test(`${(subjects || []).join(' ')} ${title || ''}`);
 
 function fromSearchDoc(d) {
   const id = workId(d.key);
+  const seriesTitle = d.series_name?.[0] || '';
+  const seq = d.series_position?.[0] || '';
   return {
     id,
     title: d.title || 'Untitled',
     authors: d.author_name || [],
     authorKeys: d.author_key || [],
     authorIds: (d.author_key || []).map((k) => String(k).replace(/^\/authors\//, '')),
+    writers: d.author_name || [],
+    artists: [],
     cover: coverUrl(d.cover_i),
     year: d.first_publish_year || null,
     isbn: (d.isbn || [])[0] || '',
     languages: (d.language || []).map(langName),
-    series: d.series_name?.[0] ? { title: d.series_name[0], seq: d.series_position?.[0] || '' } : null,
+    series: seriesTitle ? { title: seriesTitle, seq } : null,
+    issue: seq || '',
+    volume: '',
+    publisher: (d.publisher || [])[0] || '',
     pages: d.number_of_pages_median || null,
     subjects: (d.subject || []).slice(0, 8),
   };
@@ -55,12 +47,17 @@ function fromSubjectWork(w) {
     id: workId(w.key),
     title: w.title || 'Untitled',
     authors: (w.authors || []).map((a) => a.name).filter(Boolean),
-    authorKeys: (w.authors || []).map((a) => String(a.key || '').replace(/^\/authors\//, '')),
+    authorIds: (w.authors || []).map((a) => String(a.key || '').replace(/^\/authors\//, '')),
+    writers: (w.authors || []).map((a) => a.name).filter(Boolean),
+    artists: [],
     cover: coverUrl(w.cover_id),
     year: w.first_publish_year || null,
     isbn: '',
     languages: [],
     series: null,
+    issue: '',
+    volume: '',
+    publisher: '',
     pages: null,
     subjects: [],
   };
@@ -71,58 +68,48 @@ async function ol(path) {
 }
 
 export async function searchCatalog(q, { limit = 24 } = {}) {
-  if (hardcover.hardcoverEnabled()) return hardcover.searchCatalog(q, { limit });
+  if (comicvine.comicvineEnabled()) return comicvine.searchCatalog(q, { limit });
   const query = String(q || '').trim();
   if (!query) return [];
   return cached(`search:${query.toLowerCase()}:${limit}`, 10 * 60e3, async () => {
     const isbn = query.replace(/[-\s]/g, '');
     const url = /^\d{9}[\dXx]$|^\d{13}$/.test(isbn)
       ? `${OL}/search.json?isbn=${encodeURIComponent(isbn)}&limit=${limit}&fields=${SEARCH_FIELDS}`
-      : `${OL}/search.json?q=${encodeURIComponent(query)}&limit=${limit}&fields=${SEARCH_FIELDS}`;
+      : `${OL}/search.json?q=${encodeURIComponent(`${query} subject:comics`)}&limit=${Math.min(40, limit * 2)}&fields=${SEARCH_FIELDS}`;
     const d = await fetchJson(url, { headers: UA }, 20000);
-    return (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id));
+    const docs = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id));
+    const comics = docs.filter((b) => comicish(b.subjects, b.title));
+    return (comics.length ? comics : docs).slice(0, limit);
   });
 }
 
 export async function subjectBooks(subject, { limit = 18 } = {}) {
-  if (hardcover.hardcoverEnabled()) return hardcover.subjectBooks(subject, { limit });
+  if (comicvine.comicvineEnabled()) return comicvine.subjectBooks(subject, { limit });
   const id = String(subject || '').trim().toLowerCase().replace(/\s+/g, '_');
   if (!id) return [];
   return cached(`subject:${id}:${limit}`, 30 * 60e3, async () => {
-    const q = `subject:${id.replace(/_/g, ' ')}`;
+    const q = `subject:comics ${id.replace(/_/g, ' ')}`;
     const d = await fetchJson(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&fields=${SEARCH_FIELDS}`, { headers: UA }, 20000);
     const items = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id));
     if (items.length) return items;
-    const fallback = await ol(`/subjects/${encodeURIComponent(id)}.json?limit=${limit}`);
+    const fallback = await ol(`/subjects/comics.json?limit=${limit}`);
     return (fallback.works || []).map(fromSubjectWork).filter((b) => b.id);
   });
 }
 
 export async function trendingBooks({ limit = 18 } = {}) {
-  if (hardcover.hardcoverEnabled()) return hardcover.trendingBooks({ limit });
-  return cached(`trending:${limit}`, 30 * 60e3, async () => {
-    const d = await ol(`/trending/daily.json?limit=${limit}`);
-    return (d.works || []).map((w) => fromSearchDoc({
-      key: w.key, title: w.title, author_name: w.author_name, author_key: w.author_key,
-      cover_i: w.cover_i, first_publish_year: w.first_publish_year,
-    })).filter((b) => b.id);
-  });
+  if (comicvine.comicvineEnabled()) return comicvine.trendingBooks({ limit });
+  return subjectBooks('comics', { limit });
 }
 
 export async function discoverRows(genres, limit = 18) {
-  if (hardcover.hardcoverEnabled()) {
-    const rows = await hardcover.discoverRows(genres, limit);
-    return rows.map((r) => {
-      const meta = GENRES.find((x) => x.id === r.id);
-      return meta ? { ...r, title: meta.name } : r;
-    });
-  }
-  const rows = [{ id: 'trending', title: 'Trending today', items: await trendingBooks({ limit }) }];
+  if (comicvine.comicvineEnabled()) return comicvine.discoverRows(genres, limit);
+  const rows = [{ id: 'comics', title: 'Comics', items: await subjectBooks('comics', { limit }) }];
   for (const g of genres || []) {
-    const meta = GENRES.find((x) => x.id === g) || { id: g, name: g.replace(/_/g, ' ') };
+    const meta = GENRES.find((x) => x.id === g) || { id: g, name: String(g).replace(/_/g, ' ') };
     try {
       rows.push({ id: meta.id, title: meta.name, items: await subjectBooks(meta.id, { limit }) });
-    } catch { /* skip a genre that Open Library does not know */ }
+    } catch { /* skip a subject Open Library does not know */ }
   }
   return rows;
 }
@@ -143,16 +130,8 @@ function editionLang(ed) {
   return langName(key.replace(/^\/languages\//, ''));
 }
 
-function isEbookFormat(fmt) {
-  return /ebook|e-book|kindle|electronic|digital/i.test(String(fmt || ''));
-}
-
-function isAudiobookFormat(fmt) {
-  return /audio|audible|mp3|m4b|spoken/i.test(String(fmt || ''));
-}
-
 export async function getBook(id) {
-  if (/^HC\d+$/i.test(String(id || ''))) return hardcover.getBook(id);
+  if (/^CVI\d+$/i.test(String(id || ''))) return comicvine.getBook(id);
   const workKey = workId(id);
   if (!/^OL\d+W$/.test(workKey)) throw Object.assign(new Error('invalid_book'), { code: 'invalid_book' });
   return cached(`book:${workKey}`, 30 * 60e3, async () => {
@@ -171,8 +150,7 @@ export async function getBook(id) {
       title: ed.title || work.title,
       language: editionLang(ed),
       format: ed.physical_format || '',
-      ebook: isEbookFormat(ed.physical_format),
-      audiobook: isAudiobookFormat(ed.physical_format),
+      comic: /comic|graphic|manga/i.test(`${ed.physical_format || ''} ${ed.title || ''}`) || true,
       isbn: (ed.isbn_13 || ed.isbn_10 || [])[0] || '',
       publisher: (ed.publishers || [])[0] || '',
       year: String(ed.publish_date || '').match(/\d{4}/)?.[0] || '',
@@ -180,7 +158,7 @@ export async function getBook(id) {
       cover: coverUrl(ed.covers?.[0], 'L'),
     }));
     const want = langName(state.settings?.general?.contentLanguage || 'english');
-    const langScore = (e) => (e.language === want ? 4 : e.language === 'english' ? 2 : 0) + (e.ebook ? 2 : 0) + (e.isbn ? 1 : 0);
+    const langScore = (e) => (e.language === want ? 4 : e.language === 'english' ? 2 : 0) + (e.isbn ? 1 : 0);
     editions.sort((a, b) => langScore(b) - langScore(a));
     const pick = editions[0] || null;
     return {
@@ -188,6 +166,8 @@ export async function getBook(id) {
       title: work.title || 'Untitled',
       authors,
       authorIds,
+      writers: authors,
+      artists: [],
       description: stripHtml(descText(work.description)),
       subjects: (work.subjects || []).filter((s) => !/^nyt:|^award:|^series:/i.test(s)).slice(0, 12),
       cover: coverUrl(work.covers?.find((c) => c > 0), 'L') || pick?.cover || '',
@@ -196,17 +176,16 @@ export async function getBook(id) {
       language: pick?.language || 'english',
       pages: pick?.pages || null,
       series: null,
-      editions: [
-        ...editions.filter((e) => e.ebook).slice(0, 12),
-        ...editions.filter((e) => e.audiobook).slice(0, 8),
-        ...editions.filter((e) => !e.ebook && !e.audiobook).slice(0, 8),
-      ],
+      issue: '',
+      volume: '',
+      publisher: pick?.publisher || '',
+      editions: editions.slice(0, 16),
     };
   });
 }
 
 export async function searchAuthors(q, { limit = 12 } = {}) {
-  if (hardcover.hardcoverEnabled()) return hardcover.searchAuthors(q, { limit });
+  if (comicvine.comicvineEnabled()) return comicvine.searchAuthors(q, { limit });
   const query = String(q || '').trim();
   if (!query) return [];
   return cached(`ol:authors:${query.toLowerCase()}:${limit}`, 10 * 60e3, async () => {
@@ -217,12 +196,12 @@ export async function searchAuthors(q, { limit = 12 } = {}) {
       image: '',
       booksCount: a.work_count || 0,
       overview: '',
-    })).filter((a) => /^OL\d+A$/.test(a.foreignId));
+    })).filter((a) => /^OL\d+A$/.test(a.foreignId) && a.name.length < 60 && !/https?:|www\.|streaming|download|\bvf\b/i.test(a.name));
   });
 }
 
 export async function getAuthor(id) {
-  if (/^HC\d+$/i.test(String(id || ''))) return hardcover.getAuthor(id);
+  if (/^CVP\d+$/i.test(String(id || ''))) return comicvine.getAuthor(id);
   const key = String(id || '').replace(/^\/authors\//, '');
   if (!/^OL\d+A$/.test(key)) throw Object.assign(new Error('invalid_author'), { code: 'invalid_author' });
   return cached(`ol:author:${key}`, 30 * 60e3, async () => {
@@ -239,7 +218,7 @@ export async function getAuthor(id) {
 }
 
 export async function authorBooks(id, { limit = 200 } = {}) {
-  if (/^HC\d+$/i.test(String(id || ''))) return hardcover.authorBooks(id, { limit });
+  if (/^CVP\d+$/i.test(String(id || ''))) return comicvine.authorBooks(id, { limit });
   const key = String(id || '').replace(/^\/authors\//, '');
   if (!/^OL\d+A$/.test(key)) throw Object.assign(new Error('invalid_author'), { code: 'invalid_author' });
   return cached(`ol:authorbooks:${key}:${limit}`, 30 * 60e3, async () => {
@@ -250,26 +229,30 @@ export async function authorBooks(id, { limit = 200 } = {}) {
       title: w.title || 'Untitled',
       authors: [author.name],
       authorIds: [key],
+      writers: [author.name],
+      artists: [],
       cover: coverUrl(w.covers?.find((c) => c > 0)),
       year: null,
       isbn: '',
       series: null,
+      issue: '',
+      publisher: '',
     })).filter((b) => /^OL\d+W$/.test(b.id));
   });
 }
 
 export async function searchSeries(q, { limit = 12 } = {}) {
-  if (hardcover.hardcoverEnabled()) return hardcover.searchSeries(q, { limit });
+  if (comicvine.comicvineEnabled()) return comicvine.searchSeries(q, { limit });
   return [];
 }
 
 export async function getSeries(id) {
-  if (/^HC\d+$/i.test(String(id || ''))) return hardcover.getSeries(id);
+  if (/^CVV\d+$/i.test(String(id || ''))) return comicvine.getSeries(id);
   throw Object.assign(new Error('invalid_series'), { code: 'invalid_series' });
 }
 
 export async function seriesBooks(id, { limit = 80 } = {}) {
-  if (/^HC\d+$/i.test(String(id || ''))) return hardcover.seriesBooks(id, { limit });
+  if (/^CVV\d+$/i.test(String(id || ''))) return comicvine.seriesBooks(id, { limit });
   throw Object.assign(new Error('invalid_series'), { code: 'invalid_series' });
 }
 
@@ -287,6 +270,6 @@ export function applyEdition(book, editionId) {
     cover: ed.cover || book.cover,
     editionId: ed.id,
     format: ed.format,
-    publisher: ed.publisher,
+    publisher: ed.publisher || book.publisher,
   };
 }

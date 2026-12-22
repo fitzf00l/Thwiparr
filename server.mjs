@@ -1,5 +1,5 @@
-// Leafarr – ebook and audiobook request manager
-// Hardcover / Open Library catalog → Chaptarr, or Newznab / Prowlarr → download clients → library folder
+// Thwiparr – comic request manager
+// Comic Vine / Open Library catalog → Mylar, or Newznab / Prowlarr → download clients → library folder
 import http from 'node:http';
 import fss from 'node:fs';
 import path from 'node:path';
@@ -9,8 +9,8 @@ import {
   applyEdition, authorBooks, catalogName, discoverRows, GENRES, getAuthor, getSeries, searchAuthors, searchCatalog,
   searchSeries, seriesBooks, subjectBooks, validAuthorId, validBookId, validSeriesId,
 } from './src/catalog.mjs';
-import { chaptarrAvailability, chaptarrEnabled, testChaptarr } from './src/chaptarr.mjs';
-import { testHardcover } from './src/hardcover.mjs';
+import { mylarAvailability, mylarEnabled, testMylar } from './src/mylar.mjs';
+import { testComicvine } from './src/comicvine.mjs';
 import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
 import { folderParts, parseFolderTemplate, PREVIEW_BOOKS } from './src/naming.mjs';
 import { EVENTS, testNotify } from './src/notify.mjs';
@@ -19,31 +19,33 @@ import { testQbit } from './src/qbit.mjs';
 import {
   ACTIVE, approveRequest, bookFor, createManualRequest, createRequest, declineRequest, poll, pollWatches, publicRequest,
   publicWatch, requestAuthorBooks, requestSeriesBooks, requestWithRelease, searchManual, statusResolver,
-  unwatchAuthor, watchAuthor,
+  unwatchAuthor, watchAuthor, watchSeries,
 } from './src/requests.mjs';
 import { testSab } from './src/sab.mjs';
-import { AUDIOBOOK_DIR, LIBRARY_DIR, loadState, mediaOf, save, state } from './src/store.mjs';
+import { LIBRARY_DIR, loadState, save, state } from './src/store.mjs';
 import { testTransmission } from './src/transmission.mjs';
 import { appUrl, flushLog, log, logBuffer, logError, logWarn, randomId, trimUrl, uncache, UserError } from './src/util.mjs';
 
 const VERSION = JSON.parse(fss.readFileSync(new URL('./package.json', import.meta.url))).version;
-const PORT = Number(process.env.PORT || 5058);
+const PORT = Number(process.env.PORT || 5059);
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
+const BOOK_ID = '(OL\\d+W|CVI\\d+)';
+const AUTHOR_ID = '(OL\\d+A|CVP\\d+)';
+const SERIES_ID = '(CVV\\d+)';
 
 async function annotate(books, { remote = false } = {}) {
   const st = await statusResolver();
   return Promise.all(books.map(async (b) => {
-    const status = st(b) || { ebook: null, audiobook: null };
-    if (remote && chaptarrEnabled()) {
-      const avail = await chaptarrAvailability(b);
-      if (avail.ebook) status.ebook = { state: 'available' };
-      if (avail.audiobook) status.audiobook = { state: 'available' };
-      if (avail.ebook || avail.audiobook) status.state = 'available';
+    const status = st(b) || { comic: null };
+    if (remote && mylarEnabled()) {
+      const avail = await mylarAvailability(b);
+      if (avail.comic) status.comic = { state: 'available' };
+      if (avail.comic) status.state = 'available';
     }
     return {
       ...b,
-      status: status.state || status.ebook || status.audiobook ? status : null,
-      library: { ebook: status?.ebook || null, audiobook: status?.audiobook || null },
+      status: status.state || status.comic ? status : null,
+      library: { comic: status?.comic || null },
     };
   }));
 }
@@ -51,10 +53,12 @@ async function annotate(books, { remote = false } = {}) {
 const mask = (s) => {
   const out = structuredClone(s);
   delete out.kavita;
-  out.hardcover = out.hardcover || { enabled: false, apiToken: '' };
-  out.hardcover.hasApiToken = !!out.hardcover.apiToken; out.hardcover.apiToken = '';
-  out.chaptarr = out.chaptarr || { enabled: false, url: '', apiKey: '' };
-  out.chaptarr.hasApiKey = !!out.chaptarr.apiKey; out.chaptarr.apiKey = '';
+  delete out.hardcover;
+  delete out.chaptarr;
+  out.comicvine = out.comicvine || { enabled: false, apiKey: '' };
+  out.comicvine.hasApiKey = !!out.comicvine.apiKey; out.comicvine.apiKey = '';
+  out.mylar = out.mylar || { enabled: false, url: '', apiKey: '' };
+  out.mylar.hasApiKey = !!out.mylar.apiKey; out.mylar.apiKey = '';
   out.sab.hasApiKey = !!out.sab.apiKey; out.sab.apiKey = '';
   out.prowlarr.hasApiKey = !!out.prowlarr.apiKey; out.prowlarr.apiKey = '';
   for (const sec of [out.qbit, out.nzbget, out.transmission]) { sec.hasPassword = !!sec.password; sec.password = ''; }
@@ -62,7 +66,6 @@ const mask = (s) => {
   out.notifications.ntfy.hasToken = !!out.notifications.ntfy.token; out.notifications.ntfy.token = '';
   out.indexers = (out.indexers || []).map((i) => ({ ...i, hasApiKey: !!i.apiKey, apiKey: '' }));
   out.libraryDir = LIBRARY_DIR;
-  out.audiobookDir = AUDIOBOOK_DIR;
   return out;
 };
 const keepKey = (incoming, stored) => (incoming === undefined || incoming === '' ? stored : incoming || '');
@@ -93,31 +96,24 @@ function applySettings(body) {
     if (g.retryHours !== undefined) s.general.retryHours = Math.min(720, Math.max(0, Math.round(Number(g.retryHours)) || 0));
     if (g.stallHours !== undefined) s.general.stallHours = Math.min(168, Math.max(1, Number(g.stallHours) || 6));
     if (Array.isArray(g.preferredFormats)) s.general.preferredFormats = g.preferredFormats.map((x) => String(x).toLowerCase()).filter(Boolean);
-    if (Array.isArray(g.preferredAudioFormats)) s.general.preferredAudioFormats = g.preferredAudioFormats.map((x) => String(x).toLowerCase()).filter(Boolean);
   }
   if (lib) s.library = { ...s.library, folderTemplate: template !== undefined ? template : s.library.folderTemplate };
-  if (body.hardcover) {
-    const h = body.hardcover;
-    s.hardcover = {
-      enabled: h.enabled !== undefined ? bool(h.enabled) : s.hardcover?.enabled,
-      apiToken: keepKey(h.apiToken, s.hardcover?.apiToken || ''),
+  if (body.comicvine) {
+    const h = body.comicvine;
+    s.comicvine = {
+      enabled: h.enabled !== undefined ? bool(h.enabled) : s.comicvine?.enabled,
+      apiKey: keepKey(h.apiKey, s.comicvine?.apiKey || ''),
     };
-    if (s.hardcover.apiToken && h.enabled === undefined) s.hardcover.enabled = true;
+    if (s.comicvine.apiKey && h.enabled === undefined) s.comicvine.enabled = true;
   }
-  if (body.chaptarr) {
-    const c = body.chaptarr;
-    s.chaptarr = {
-      enabled: c.enabled !== undefined ? bool(c.enabled) : s.chaptarr?.enabled,
-      url: c.url !== undefined ? trimUrl(c.url) : s.chaptarr?.url,
-      apiKey: keepKey(c.apiKey, s.chaptarr?.apiKey || ''),
-      ebookRoot: str(c.ebookRoot, s.chaptarr?.ebookRoot || ''),
-      audiobookRoot: str(c.audiobookRoot, s.chaptarr?.audiobookRoot || ''),
-      ebookQualityProfileId: c.ebookQualityProfileId !== undefined ? Number(c.ebookQualityProfileId) || 0 : (s.chaptarr?.ebookQualityProfileId || 0),
-      audiobookQualityProfileId: c.audiobookQualityProfileId !== undefined ? Number(c.audiobookQualityProfileId) || 0 : (s.chaptarr?.audiobookQualityProfileId || 0),
-      ebookMetadataProfileId: c.ebookMetadataProfileId !== undefined ? Number(c.ebookMetadataProfileId) || 0 : (s.chaptarr?.ebookMetadataProfileId || 0),
-      audiobookMetadataProfileId: c.audiobookMetadataProfileId !== undefined ? Number(c.audiobookMetadataProfileId) || 0 : (s.chaptarr?.audiobookMetadataProfileId || 0),
+  if (body.mylar) {
+    const c = body.mylar;
+    s.mylar = {
+      enabled: c.enabled !== undefined ? bool(c.enabled) : s.mylar?.enabled,
+      url: c.url !== undefined ? trimUrl(c.url) : s.mylar?.url,
+      apiKey: keepKey(c.apiKey, s.mylar?.apiKey || ''),
     };
-    if (s.chaptarr.apiKey && c.enabled === undefined) s.chaptarr.enabled = true;
+    if (s.mylar.apiKey && c.enabled === undefined) s.mylar.enabled = true;
   }
   if (body.sab) {
     const b = body.sab;
@@ -125,7 +121,7 @@ function applySettings(body) {
       enabled: b.enabled !== undefined ? bool(b.enabled) : s.sab.enabled,
       url: b.url !== undefined ? trimUrl(b.url) : s.sab.url,
       apiKey: keepKey(b.apiKey, s.sab.apiKey),
-      category: b.category !== undefined ? String(b.category).trim() || 'leafarr' : s.sab.category,
+      category: b.category !== undefined ? String(b.category).trim() || 'thwiparr' : s.sab.category,
       pathFrom: str(b.pathFrom, s.sab.pathFrom), pathTo: str(b.pathTo, s.sab.pathTo),
     };
   }
@@ -169,8 +165,7 @@ function applySettings(body) {
       enabled: b.enabled !== undefined ? bool(b.enabled) : s.prowlarr.enabled,
       url: b.url !== undefined ? trimUrl(b.url) : s.prowlarr.url,
       apiKey: keepKey(b.apiKey, s.prowlarr.apiKey),
-      categories: b.categories !== undefined ? String(b.categories).replace(/[^0-9,]/g, '') || '7020' : s.prowlarr.categories,
-      audioCategories: b.audioCategories !== undefined ? String(b.audioCategories).replace(/[^0-9,]/g, '') || '3030,3000' : (s.prowlarr.audioCategories || '3030,3000'),
+      categories: b.categories !== undefined ? String(b.categories).replace(/[^0-9,]/g, '') || '7030,7000' : s.prowlarr.categories,
     };
   }
   if (Array.isArray(body.indexers)) {
@@ -180,8 +175,7 @@ function applySettings(body) {
       name: String(i.name || 'Indexer').trim().slice(0, 60),
       url: trimUrl(i.url),
       apiKey: keepKey(i.apiKey, old.get(i.id)?.apiKey || ''),
-      categories: String(i.categories || '7020').replace(/[^0-9,]/g, ''),
-      audioCategories: String(i.audioCategories || old.get(i.id)?.audioCategories || '3030,3000').replace(/[^0-9,]/g, ''),
+      categories: String(i.categories || '7030,7000').replace(/[^0-9,]/g, ''),
       enabled: i.enabled !== false,
     }));
   }
@@ -207,7 +201,6 @@ function applySettings(body) {
       };
     }
   }
-  delete s.kavita;
   uncache('discover:');
 }
 
@@ -271,7 +264,7 @@ route('GET', '/api/config', USER, () => ({
   genres: state.settings.general.discoverGenres || [],
   language: state.settings.general.contentLanguage,
   catalog: catalogName(),
-  chaptarr: chaptarrEnabled(),
+  mylar: mylarEnabled(),
 }));
 route('GET', '/api/discover', USER, async () => {
   const rows = await discoverRows(state.settings.general.discoverGenres, state.settings.general.rowItems || 18);
@@ -279,7 +272,7 @@ route('GET', '/api/discover', USER, async () => {
 });
 route('GET', '/api/lists', USER, async () => {
   const rows = await discoverRows([], state.settings.general.rowItems || 18);
-  return Promise.all(rows.filter((r) => r.id === 'want-to-read' || r.id === 'currently-reading').map(async (r) => ({ ...r, items: await annotate(r.items) })));
+  return Promise.all(rows.filter((r) => r.id === 'recent' || r.id === 'comics').map(async (r) => ({ ...r, items: await annotate(r.items) })));
 });
 route('GET', '/api/search', USER, async ({ url }) => {
   const q = (url.searchParams.get('q') || '').trim();
@@ -293,7 +286,7 @@ route('GET', '/api/authors', USER, async ({ url }) => {
   if (!q) return [];
   return searchAuthors(q, { limit: 16 });
 });
-route('GET', /^\/api\/author\/(OL\d+A|HC\d+)$/, USER, async ({ m, user }) => {
+route('GET', new RegExp(`^/api/author/${AUTHOR_ID}$`), USER, async ({ m, user }) => {
   const author = await getAuthor(m[1]);
   const books = await annotate(await authorBooks(m[1], { limit: 200 }));
   const watch = state.watches.find((w) => w.authorId === m[1] && (w.requestedBy === user.id || user.role === 'admin'));
@@ -304,45 +297,46 @@ route('GET', '/api/series', USER, async ({ url }) => {
   if (!q) return [];
   return searchSeries(q, { limit: 16 });
 });
-route('GET', /^\/api\/series\/(HC\d+)$/, USER, async ({ m }) => {
+route('GET', new RegExp(`^/api/series/${SERIES_ID}$`), USER, async ({ m, user }) => {
   const series = await getSeries(m[1]);
-  return { ...series, books: await annotate(await seriesBooks(m[1], { limit: 80 })) };
+  const watch = state.watches.find((w) => w.seriesId === m[1] && (w.requestedBy === user.id || user.role === 'admin'));
+  return { ...series, books: await annotate(await seriesBooks(m[1], { limit: 80 })), watch: watch ? publicWatch(watch) : null };
 });
 route('GET', '/api/watches', USER, ({ user }) => {
   const all = user.role === 'admin';
   return state.watches.filter((w) => all || w.requestedBy === user.id).map(publicWatch);
 });
 route('POST', '/api/watches', USER, async ({ user, body }) => {
+  if (body.seriesId) {
+    if (!validSeriesId(body.seriesId)) throw new UserError('invalid_series');
+    return watchSeries(user, await getSeries(body.seriesId));
+  }
   if (!validAuthorId(body.authorId)) throw new UserError('invalid_author');
-  return watchAuthor(user, await getAuthor(body.authorId), body.mediaType);
+  return watchAuthor(user, await getAuthor(body.authorId));
 });
 route('DELETE', /^\/api\/watches\/([a-z0-9]+)$/, USER, async ({ m, user }) => unwatchAuthor(user, m[1]));
-route('GET', /^\/api\/book\/(OL\d+W|HC\d+)$/, USER, async ({ m, user, url }) => {
-  const media = mediaOf(url.searchParams.get('media'));
+route('GET', new RegExp(`^/api/book/${BOOK_ID}$`), USER, async ({ m, user, url }) => {
   const book = applyEdition(await bookFor(m[1]), url.searchParams.get('edition') || '');
   const requested = state.requests.filter((x) => x.bookId === m[1]);
-  const current = requested.find((x) => mediaOf(x.mediaType || x.book?.mediaType) === media);
+  const current = requested[0];
   const shown = !url.searchParams.get('edition') && current?.book ? { ...book, ...current.book, editions: book.editions } : book;
   const [annotated] = await annotate([shown], { remote: true });
   const pack = (r) => {
     if (!r) return null;
     const visible = can(user, 'manageRequests') || r.requestedBy === user.id;
-    return visible ? publicRequest(r) : { status: r.status, mediaType: mediaOf(r.mediaType || r.book?.mediaType) };
+    return visible ? publicRequest(r) : { status: r.status, mediaType: 'comic' };
   };
-  const requests = {
-    ebook: pack(requested.find((x) => mediaOf(x.mediaType || x.book?.mediaType) === 'ebook')),
-    audiobook: pack(requested.find((x) => mediaOf(x.mediaType || x.book?.mediaType) === 'audiobook')),
-  };
-  return { ...annotated, mediaType: media, request: requests[media], requests };
+  const request = pack(requested.find((x) => x.status !== 'declined') || requested[0]);
+  return { ...annotated, mediaType: 'comic', request, requests: { comic: request } };
 });
-route('GET', /^\/api\/book\/(OL\d+W|HC\d+)\/releases$/, MANAGER, async ({ m, url }) => {
-  const book = { ...(await bookFor(m[1])), mediaType: mediaOf(url.searchParams.get('media')) };
+route('GET', new RegExp(`^/api/book/${BOOK_ID}/releases$`), MANAGER, async ({ m, url }) => {
+  const book = { ...(await bookFor(m[1])), mediaType: 'comic' };
   const rel = await findReleases(book, String(url.searchParams.get('q') || '').trim());
   return rel.map(({ link, ...r }) => r);
 });
-route('POST', /^\/api\/book\/(OL\d+W|HC\d+)\/download$/, MANAGER, async ({ m, user, body }) => {
+route('POST', new RegExp(`^/api/book/${BOOK_ID}/download$`), MANAGER, async ({ m, user, body }) => {
   if (!body.guid) throw new UserError('invalid_request');
-  return publicRequest(await requestWithRelease(user, m[1], body.guid, body.q, body.mediaType));
+  return publicRequest(await requestWithRelease(user, m[1], body.guid, body.q));
 });
 
 route('GET', '/api/requests', USER, ({ user, url }) => {
@@ -351,15 +345,15 @@ route('GET', '/api/requests', USER, ({ user, url }) => {
 });
 route('POST', '/api/requests', USER, async ({ user, body }) => {
   if (!validBookId(body.bookId)) throw new UserError('invalid_book');
-  return publicRequest(await createRequest(user, body.bookId, body.editionId, body.mediaType));
+  return publicRequest(await createRequest(user, body.bookId, body.editionId));
 });
 route('POST', '/api/requests/author', USER, async ({ user, body }) => {
   if (!validAuthorId(body.authorId)) throw new UserError('invalid_author');
-  return requestAuthorBooks(user, body.authorId, body.mediaType);
+  return requestAuthorBooks(user, body.authorId);
 });
 route('POST', '/api/requests/series', USER, async ({ user, body }) => {
   if (!validSeriesId(body.seriesId)) throw new UserError('invalid_series');
-  return requestSeriesBooks(user, body.seriesId, body.mediaType);
+  return requestSeriesBooks(user, body.seriesId);
 });
 route('POST', '/api/requests/manual/search', USER, ({ user, body }) => searchManual(user, body));
 route('POST', '/api/requests/manual', USER, async ({ user, body }) => publicRequest(await createManualRequest(user, body)));
@@ -412,19 +406,16 @@ route('POST', '/api/settings/folder-preview', ADMIN, ({ body }) => {
     return { examples: [], error: e.code };
   }
   return {
-    examples: PREVIEW_BOOKS.flatMap((b) => [
-      path.posix.join(LIBRARY_DIR.replace(/\\/g, '/'), ...folderParts(parsed, b)),
-      path.posix.join(AUDIOBOOK_DIR.replace(/\\/g, '/'), ...folderParts(parsed, b)),
-    ]),
+    examples: PREVIEW_BOOKS.map((b) => path.posix.join(LIBRARY_DIR.replace(/\\/g, '/'), ...folderParts(parsed, b))),
   };
 });
-route('POST', '/api/settings/test/hardcover', ADMIN, async ({ body }) => testHardcover({
+route('POST', '/api/settings/test/comicvine', ADMIN, async ({ body }) => testComicvine({
   enabled: true,
-  apiToken: keepKey(body.apiToken, state.settings.hardcover?.apiToken || ''),
+  apiKey: keepKey(body.apiKey, state.settings.comicvine?.apiKey || ''),
 }));
-route('POST', '/api/settings/test/chaptarr', ADMIN, async ({ body }) => testChaptarr({
-  url: trimUrl(body.url ?? state.settings.chaptarr?.url),
-  apiKey: keepKey(body.apiKey, state.settings.chaptarr?.apiKey || ''),
+route('POST', '/api/settings/test/mylar', ADMIN, async ({ body }) => testMylar({
+  url: trimUrl(body.url ?? state.settings.mylar?.url),
+  apiKey: keepKey(body.apiKey, state.settings.mylar?.apiKey || ''),
 }));
 route('POST', '/api/settings/test/sab', ADMIN, async ({ body }) => testSab({
   url: trimUrl(body.url ?? state.settings.sab.url), apiKey: keepKey(body.apiKey, state.settings.sab.apiKey), category: body.category ?? state.settings.sab.category,
@@ -452,7 +443,7 @@ route('POST', /^\/api\/settings\/test\/notify\/(discord|ntfy)$/, ADMIN, async ({
 });
 route('POST', '/api/settings/test/indexer', ADMIN, async ({ body }) => {
   const stored = (state.settings.indexers || []).find((i) => i.id === body.id);
-  return testIndexer({ name: body.name || 'Indexer', url: body.url, apiKey: keepKey(body.apiKey, stored?.apiKey || ''), categories: body.categories, audioCategories: body.audioCategories });
+  return testIndexer({ name: body.name || 'Indexer', url: body.url, apiKey: keepKey(body.apiKey, stored?.apiKey || ''), categories: body.categories });
 });
 
 const server = http.createServer(async (req, res) => {
@@ -510,10 +501,10 @@ try {
   process.exit(1);
 }
 try { parseFolderTemplate(state.settings.library?.folderTemplate); } catch (e) {
-  logWarn(`Library folder template "${state.settings.library?.folderTemplate}" is not valid (${e.code}); imports use {author}/{title}`);
+  logWarn(`Library folder template "${state.settings.library?.folderTemplate}" is not valid (${e.code}); imports use {series}/{title}`);
 }
 server.listen(PORT, () => {
-  log(`Leafarr ${VERSION} listening on port ${server.address().port}`);
+  log(`Thwiparr ${VERSION} listening on port ${server.address().port}`);
   if (setupRequired()) log('Setup required: open the web interface and create the owner account');
 });
 let stopping = false;
@@ -532,4 +523,4 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 setInterval(poll, 15000);
 poll();
-setInterval(() => pollWatches().catch((e) => logWarn('Author watches:', e.message)), 30 * 60e3);
+setInterval(() => pollWatches().catch((e) => logWarn('Watches:', e.message)), 30 * 60e3);

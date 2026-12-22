@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { DEFAULT_PERMISSIONS, save, state } from './store.mjs';
 import { clientIp, isHttps, log, randomId, UserError } from './util.mjs';
 
-const COOKIE = 'leafarr_session';
+const COOKIE = 'thwiparr_session';
 const SESSION_DAYS = 30;
 
 export const setupRequired = () => !state.users.some((u) => u.owner);

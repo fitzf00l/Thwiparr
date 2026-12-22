@@ -1,17 +1,17 @@
 {
-  "name": "leafarr",
-  "version": "0.6.0",
-  "description": "Request ebooks and audiobooks through Chaptarr, Hardcover, and Open Library",
+  "name": "thwiparr",
+  "version": "0.1.0",
+  "description": "Request comics through Mylar, Comic Vine, and Open Library. Comics counterpart of Leafarr.",
   "type": "module",
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",
-    "check": "node --check server.mjs && node --check src/util.mjs && node --check src/store.mjs && node --check src/auth.mjs && node --check src/catalog.mjs && node --check src/hardcover.mjs && node --check src/chaptarr.mjs && node --check src/indexers.mjs && node --check src/downloads.mjs && node --check src/qbit.mjs && node --check src/sab.mjs && node --check src/nzbget.mjs && node --check src/transmission.mjs && node --check src/naming.mjs && node --check src/requests.mjs && node --check src/notify.mjs && node --check public/app.js",
+    "check": "node --check server.mjs && node --check src/util.mjs && node --check src/store.mjs && node --check src/auth.mjs && node --check src/catalog.mjs && node --check src/comicvine.mjs && node --check src/mylar.mjs && node --check src/indexers.mjs && node --check src/downloads.mjs && node --check src/qbit.mjs && node --check src/sab.mjs && node --check src/nzbget.mjs && node --check src/transmission.mjs && node --check src/naming.mjs && node --check src/requests.mjs && node --check src/notify.mjs && node --check public/app.js",
     "test": "node --test test/*.test.mjs"
   },
   "engines": {
     "node": ">=20"
   },
   "license": "MIT",
-  "keywords": ["ebooks", "audiobooks", "hardcover", "openlibrary", "sabnzbd", "newznab", "arr", "selfhosted"]
+  "keywords": ["comics", "cbz", "cbr", "comicvine", "mylar", "openlibrary", "sabnzbd", "newznab", "arr", "selfhosted"]
 }

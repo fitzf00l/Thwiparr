@@ -1,16 +1,15 @@
 services:
-  leafarr:
+  thwiparr:
     build: .
-    container_name: leafarr
+    container_name: thwiparr
     restart: unless-stopped
     ports:
-      - "5058:5058"
+      - "5059:5059"
     volumes:
       - ./data:/data
       - /path/to/media:/media
     environment:
-      LIBRARY_DIR: /media/Books
-      AUDIOBOOK_DIR: /media/Audiobooks
-      HARDCOVER_API_TOKEN:
+      LIBRARY_DIR: /media/Comics
+      COMICVINE_API_KEY:
       PUID: 1000
       PGID: 1000

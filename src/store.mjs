@@ -6,12 +6,10 @@ import { appUrl, initLog, log, logWarn, randomId, trimUrl, UserError } from './u
 
 const env = process.env;
 export const DATA_DIR = env.DATA_DIR || path.join(process.cwd(), 'data');
-export const LIBRARY_DIR = env.LIBRARY_DIR || path.join(process.cwd(), 'library');
-export const AUDIOBOOK_DIR = env.AUDIOBOOK_DIR
-  || (env.LIBRARY_DIR ? path.join(path.dirname(env.LIBRARY_DIR), 'Audiobooks') : path.join(process.cwd(), 'audiobooks'));
+export const LIBRARY_DIR = env.LIBRARY_DIR || path.join(process.cwd(), 'comics');
 
-export const mediaOf = (v) => (String(v || '').toLowerCase() === 'audiobook' ? 'audiobook' : 'ebook');
-export const libraryRoot = (mediaType) => (mediaOf(mediaType) === 'audiobook' ? AUDIOBOOK_DIR : LIBRARY_DIR);
+export const mediaOf = () => 'comic';
+export const libraryRoot = () => LIBRARY_DIR;
 
 async function readJson(name, fallback, { disposable = false } = {}) {
   const f = path.join(DATA_DIR, name);
@@ -25,7 +23,7 @@ async function readJson(name, fallback, { disposable = false } = {}) {
     await fs.copyFile(f, copy);
     const why = text.trim() ? e.message : 'the file is empty';
     if (disposable) { logWarn(`${name} is not valid JSON (${why}) – starting without it, a copy is in ${copy}`); return fallback; }
-    throw new Error(`${f} is not valid JSON (${why}). Leafarr stops instead of overwriting it. A copy is in ${copy}.`);
+    throw new Error(`${f} is not valid JSON (${why}). Thwiparr stops instead of overwriting it. A copy is in ${copy}.`);
   }
 }
 
@@ -57,7 +55,7 @@ function settingsFromEnv() {
   return {
     general: {
       contentLanguage: (env.CONTENT_LANGUAGE || 'english').toLowerCase(),
-      discoverGenres: String(env.DISCOVER_GENRES || 'fantasy,science_fiction,mystery_and_detective_stories,romance,history,biography').split(/[;,]/).map((x) => x.trim()).filter(Boolean),
+      discoverGenres: String(env.DISCOVER_GENRES || 'superhero,manga,science_fiction,horror,fantasy,crime').split(/[;,]/).map((x) => x.trim()).filter(Boolean),
       hiddenGenres: [],
       rowItems: 18,
       defaultPermissions: { ...DEFAULT_PERMISSIONS },
@@ -66,36 +64,29 @@ function settingsFromEnv() {
       stallHours: 6,
       retryHours: env.RETRY_HOURS !== undefined && env.RETRY_HOURS !== '' ? Number(env.RETRY_HOURS) : 12,
       requireAuthor: false,
-      preferredFormats: ['epub', 'azw3', 'mobi', 'pdf'],
-      preferredAudioFormats: ['m4b', 'm4a', 'mp3', 'flac'],
+      preferredFormats: ['cbz', 'cbr', 'cb7', 'pdf'],
     },
     notifications: {
       discord: { enabled: false, webhook: '', events: ['pending', 'available', 'failed', 'stalled'] },
       ntfy: { enabled: false, server: 'https://ntfy.sh', topic: '', token: '', events: ['pending', 'available', 'failed', 'stalled'] },
     },
     library: {
-      folderTemplate: env.FOLDER_TEMPLATE || '{author}/{title}',
+      folderTemplate: env.FOLDER_TEMPLATE || '{series}/{title}',
     },
-    hardcover: {
-      enabled: env.HARDCOVER_ENABLED !== 'false' && !!env.HARDCOVER_API_TOKEN,
-      apiToken: env.HARDCOVER_API_TOKEN || '',
+    comicvine: {
+      enabled: env.COMICVINE_ENABLED !== 'false' && !!env.COMICVINE_API_KEY,
+      apiKey: env.COMICVINE_API_KEY || '',
     },
-    chaptarr: {
-      enabled: !!env.CHAPTARR_URL,
-      url: trimUrl(env.CHAPTARR_URL),
-      apiKey: env.CHAPTARR_API_KEY || '',
-      ebookRoot: env.CHAPTARR_EBOOK_ROOT || '',
-      audiobookRoot: env.CHAPTARR_AUDIOBOOK_ROOT || '',
-      ebookQualityProfileId: Number(env.CHAPTARR_EBOOK_QUALITY_PROFILE) || 0,
-      audiobookQualityProfileId: Number(env.CHAPTARR_AUDIOBOOK_QUALITY_PROFILE) || 0,
-      ebookMetadataProfileId: Number(env.CHAPTARR_EBOOK_METADATA_PROFILE) || 0,
-      audiobookMetadataProfileId: Number(env.CHAPTARR_AUDIOBOOK_METADATA_PROFILE) || 0,
+    mylar: {
+      enabled: !!env.MYLAR_URL,
+      url: trimUrl(env.MYLAR_URL),
+      apiKey: env.MYLAR_API_KEY || '',
     },
     sab: {
       enabled: !!env.SAB_URL,
       url: trimUrl(env.SAB_URL),
       apiKey: env.SAB_API_KEY || '',
-      category: env.SAB_CATEGORY || 'leafarr',
+      category: env.SAB_CATEGORY || 'thwiparr',
       pathFrom: '', pathTo: '',
     },
     nzbget: {
@@ -103,7 +94,7 @@ function settingsFromEnv() {
       url: trimUrl(env.NZBGET_URL),
       username: env.NZBGET_USERNAME || '',
       password: env.NZBGET_PASSWORD || '',
-      category: env.NZBGET_CATEGORY || 'leafarr',
+      category: env.NZBGET_CATEGORY || 'thwiparr',
       pathFrom: '', pathTo: '',
     },
     qbit: {
@@ -111,7 +102,7 @@ function settingsFromEnv() {
       url: trimUrl(env.QBIT_URL),
       username: env.QBIT_USERNAME || '',
       password: env.QBIT_PASSWORD || '',
-      category: env.QBIT_CATEGORY || 'leafarr',
+      category: env.QBIT_CATEGORY || 'thwiparr',
       pathFrom: '', pathTo: '',
     },
     transmission: {
@@ -119,7 +110,7 @@ function settingsFromEnv() {
       url: trimUrl(env.TRANSMISSION_URL),
       username: env.TRANSMISSION_USERNAME || '',
       password: env.TRANSMISSION_PASSWORD || '',
-      label: env.TRANSMISSION_LABEL ?? 'leafarr',
+      label: env.TRANSMISSION_LABEL ?? 'thwiparr',
       downloadDir: env.TRANSMISSION_DOWNLOAD_DIR || '',
       pathFrom: '', pathTo: '',
     },
@@ -127,13 +118,11 @@ function settingsFromEnv() {
       enabled: !!env.PROWLARR_URL,
       url: trimUrl(env.PROWLARR_URL),
       apiKey: env.PROWLARR_API_KEY || '',
-      categories: env.PROWLARR_CATEGORIES || '7020',
-      audioCategories: env.PROWLARR_AUDIO_CATEGORIES || '3030,3000',
+      categories: env.PROWLARR_CATEGORIES || '7030,7000',
     },
     indexers: env.NEWZNAB_URL ? [{
       id: randomId(4), name: 'Indexer', url: trimUrl(env.NEWZNAB_URL), apiKey: env.NEWZNAB_API_KEY || '',
-      categories: env.NEWZNAB_CATEGORIES || '7020',
-      audioCategories: env.NEWZNAB_AUDIO_CATEGORIES || '3030,3000',
+      categories: env.NEWZNAB_CATEGORIES || '7030,7000',
       enabled: true,
     }] : [],
   };
@@ -151,7 +140,6 @@ export const save = {
 export async function loadState() {
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.mkdir(LIBRARY_DIR, { recursive: true });
-  await fs.mkdir(AUDIOBOOK_DIR, { recursive: true });
   await initLog(DATA_DIR).catch((e) => logWarn('Log file not available:', e.message));
   const seed = settingsFromEnv();
   const stored = await readJson('settings.json', null);
@@ -161,10 +149,9 @@ export async function loadState() {
       general: {
         ...seed.general, ...stored.general,
         preferredFormats: stored.general?.preferredFormats || seed.general.preferredFormats,
-        preferredAudioFormats: stored.general?.preferredAudioFormats || seed.general.preferredAudioFormats,
       },
-      hardcover: { ...seed.hardcover, ...stored.hardcover },
-      chaptarr: { ...seed.chaptarr, ...stored.chaptarr },
+      comicvine: { ...seed.comicvine, ...stored.comicvine },
+      mylar: { ...seed.mylar, ...stored.mylar },
       library: { ...seed.library, ...stored.library },
       sab: { ...seed.sab, ...stored.sab },
       nzbget: { ...seed.nzbget, ...stored.nzbget },
@@ -177,11 +164,14 @@ export async function loadState() {
       },
     }
     : seed;
-  if (state.settings.kavita) delete state.settings.kavita;
-  if (!state.settings.chaptarr) state.settings.chaptarr = { ...seed.chaptarr };
-  if (!state.settings.prowlarr.audioCategories) state.settings.prowlarr.audioCategories = seed.prowlarr.audioCategories;
+  delete state.settings.kavita;
+  delete state.settings.hardcover;
+  delete state.settings.chaptarr;
+  if (!state.settings.comicvine) state.settings.comicvine = { ...seed.comicvine };
+  if (!state.settings.mylar) state.settings.mylar = { ...seed.mylar };
+  if (!state.settings.prowlarr.categories) state.settings.prowlarr.categories = seed.prowlarr.categories;
   state.settings.indexers = (state.settings.indexers || []).map((ix) => ({
-    ...ix, audioCategories: ix.audioCategories || '3030,3000',
+    ...ix, categories: ix.categories || '7030,7000',
   }));
   if (!stored) { await save.settings(); log('Created settings.json from environment variables'); }
   state.users = await readJson('users.json', []);

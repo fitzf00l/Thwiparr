@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0f1420">
-  <title>Leafarr</title>
-  <link rel="icon" href="/logo.svg?v=greenleaf">
+  <title>Thwiparr</title>
+  <link rel="icon" href="/logo.svg?v=thwip">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -13,12 +13,12 @@
   <div id="auth" hidden></div>
   <div id="app" hidden>
     <aside class="sidebar">
-      <a class="brand" href="#/"><img src="/logo.svg?v=greenleaf" alt=""><span>Leafarr</span></a>
+      <a class="brand" href="#/"><img src="/logo.svg?v=thwip" alt=""><span>Thwiparr</span></a>
       <nav>
         <a href="#/" data-nav="discover"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.2 8.8-2 5-5 2 2-5 5-2Z"/></svg><span>Discover</span></a>
         <a href="#/requests" data-nav="requests"><svg viewBox="0 0 24 24"><path d="M6 4h12v16l-6-3.5L6 20V4Z"/></svg><span>Requests</span><span class="nav-count" id="pending-count" hidden>0</span></a>
-        <a href="#/lists" data-nav="lists"><svg viewBox="0 0 24 24"><path d="M8 7h12M8 12h12M8 17h12M4 7h.01M4 12h.01M4 17h.01"/></svg><span>My lists</span></a>
-        <a href="#/authors" data-nav="authors"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.2"/><path d="M5 19a7 7 0 0 1 14 0"/></svg><span>Authors</span></a>
+        <a href="#/lists" data-nav="lists"><svg viewBox="0 0 24 24"><path d="M8 7h12M8 12h12M8 17h12M4 7h.01M4 12h.01M4 17h.01"/></svg><span>Recent</span></a>
+        <a href="#/authors" data-nav="authors"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.2"/><path d="M5 19a7 7 0 0 1 14 0"/></svg><span>Creators</span></a>
         <div class="nav-sec" id="admin-label" hidden>Administration</div>
         <a href="#/users" data-nav="users" id="nav-users" hidden><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19a6 6 0 0 1 12 0M16 5.2a3.2 3.2 0 0 1 0 6.4M17.5 14.2A6 6 0 0 1 21 19"/></svg><span>Users</span></a>
         <a href="#/settings" data-nav="settings" id="nav-settings" hidden><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg><span>Settings</span></a>
@@ -26,15 +26,15 @@
       <div class="sidebar-foot">
         <div class="user-chip" id="who"></div>
         <button type="button" class="linkish" id="logout">Sign out</button>
-        <div class="foot-meta" id="catalog-credit">Catalog data from Hardcover</div>
+        <div class="foot-meta" id="catalog-credit">Catalog data from Comic Vine</div>
       </div>
     </aside>
     <div class="main">
       <header class="topbar">
-        <a class="brand brand-mobile" href="#/"><img src="/logo.svg?v=greenleaf" alt=""><span>Leafarr</span></a>
+        <a class="brand brand-mobile" href="#/"><img src="/logo.svg?v=thwip" alt=""><span>Thwiparr</span></a>
         <form class="search" id="search-form">
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input id="search-q" type="search" placeholder="Search books, authors, ISBN" autocomplete="off">
+          <input id="search-q" type="search" placeholder="Search series, issues, creators" autocomplete="off">
         </form>
       </header>
       <main id="view"></main>
@@ -42,7 +42,7 @@
     <nav class="tabbar" id="tabbar">
       <a href="#/" data-nav="discover">Discover</a>
       <a href="#/requests" data-nav="requests">Requests</a>
-      <a href="#/authors" data-nav="authors">Authors</a>
+      <a href="#/authors" data-nav="authors">Creators</a>
       <a href="#/more" data-nav="more">More</a>
     </nav>
   </div>

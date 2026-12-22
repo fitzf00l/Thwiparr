@@ -56,7 +56,7 @@ export async function testQbit(conf) {
 
 export async function sendToQbit(reqId, rel) {
   const conf = state.settings.qbit;
-  const tag = `leafarr-${reqId}-${randomId(3)}`;
+  const tag = `thwiparr-${reqId}-${randomId(3)}`;
   const form = new FormData();
   form.set('urls', rel.link);
   form.set('paused', 'false');
