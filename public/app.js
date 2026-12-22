@@ -1,221 +1,808 @@
-// Spokarr – app shell and router
-import { lang, setLang, t } from './i18n.js';
-import { api, avatar, empty, errText, esc, icon, langSwitch, post, toast, view } from './lib.js';
-import { renderInvite, renderLogin } from './pages/auth.js';
-import { pageBook, stopBook } from './pages/book.js';
-import { pageDiscover, pageList, pageRow, pageSearch } from './pages/catalog.js';
-import { pageLists } from './pages/lists.js';
-import { pageRequests, stopRequests } from './pages/requests.js';
-import { pageSettings } from './pages/settings.js';
-import { pageUsers } from './pages/users.js';
-import { can, isAdmin, session } from './session.js';
+const view = document.getElementById('view');
+const authBox = document.getElementById('auth');
+const appBox = document.getElementById('app');
+const ERRORS = {
+  login_failed: 'Wrong username or password.',
+  login_rate_limited: 'Too many sign-in attempts. Wait a few minutes.',
+  login_disabled: 'This account is disabled.',
+  password_short: 'Enter a password.',
+  invalid_username: 'Pick a longer username.',
+  username_taken: 'That username is already taken.',
+  password_mismatch: 'The passwords do not match.',
+  setup_required: 'Create the owner account first.',
+  already_requested: 'This book is already requested.',
+  already_available: 'This format is already in the library.',
+  no_ebook_files: 'The download did not contain an ebook file.',
+  no_audiobook_files: 'The download did not contain an audiobook file.',
+  indexer_not_configured: 'Add Prowlarr or an indexer in Settings first.',
+  not_found: 'No matching release was found.',
+  no_client: 'No download client is configured for this release type.',
+  unauthorized: 'Please sign in.',
+  forbidden: 'You do not have permission to do that.',
+  hardcover_not_configured: 'Add a Hardcover API token in Settings first.',
+  hardcover_bad_key: 'Hardcover rejected the API token.',
+  hardcover_unreachable: 'Hardcover is not reachable.',
+  hardcover_rate_limited: 'Hardcover rate-limited this request. Try again in a moment.',
+  hardcover_error: 'Hardcover returned an error.',
+  chaptarr_incomplete: 'Add the Chaptarr address and API key in Settings first.',
+  chaptarr_bad_key: 'Chaptarr rejected the API key.',
+  chaptarr_unreachable: 'Chaptarr is not reachable.',
+  chaptarr_not_found: 'Chaptarr could not match this book.',
+  chaptarr_error: 'Chaptarr returned an error.',
+  invalid_author: 'That author could not be found.',
+  invalid_series: 'That series could not be found.',
+  upstream: 'A connected service failed.',
+};
 
-const app = document.getElementById('app');
-const authRoot = document.getElementById('auth');
-const searchInput = document.getElementById('searchInput');
+let status = { user: null, setupRequired: false };
+let config = {};
+let requestFilter = 'all';
+let settingsTab = 'general';
 
-function setActive(name) {
-  document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === name));
-}
-
-function applyStaticTexts() {
-  document.querySelectorAll('[data-i18n]').forEach((el) => (el.textContent = t(el.dataset.i18n)));
-  searchInput.placeholder = t('search.placeholder');
-  renderLangSwitches();
-}
-function renderLangSwitches() {
-  document.querySelectorAll('.lang-switch').forEach((el) => (el.innerHTML = langSwitch()));
-}
-function changeLang(code) {
-  if (code === lang) return;
-  setLang(code);
-  applyStaticTexts();
-  renderUserChip();
-  if (session.user) { renderUpdate(); route(); } else start();
-}
-document.addEventListener('click', (e) => {
-  const b = e.target.closest('.lang-switch [data-lang]');
-  if (!b) return;
-  changeLang(b.dataset.lang);
-  b.closest('.sheet-back')?.remove();
-});
-
-function renderUserChip() {
-  const u = session.user;
-  document.querySelectorAll('[data-admin]').forEach((el) => (el.hidden = !isAdmin()));
-  const absUrl = session.config.absUrl;
-  document.querySelectorAll('.abs-link').forEach((a) => { if (absUrl) { a.href = absUrl; a.hidden = false; } else a.hidden = true; });
-  const chip = document.getElementById('userChip');
-  if (!u) { chip.innerHTML = ''; return; }
-  chip.innerHTML = `${avatar(u.username)}<div class="chip-text"><b>${esc(u.username)}</b><small>${esc(u.owner ? t('users.role.owner') : t('users.role.' + u.role))}</small></div>
-    <button class="icon-btn" id="logoutBtn" title="${esc(t('nav.signOut'))}" aria-label="${esc(t('nav.signOut'))}">${icon.logout}</button>`;
-  chip.querySelector('#logoutBtn').addEventListener('click', signOut);
-}
-
-async function signOut() {
-  await post('/api/auth/logout').catch(() => {});
-  // no automatic SSO redirect on the login page that follows
-  try { sessionStorage.setItem('spokarr_signed_out', '1'); } catch { /* private mode */ }
-  session.user = null;
-  start();
-}
-
-// the open More sheet: the button closes it again instead of stacking a second one (#276)
-let closeSheet = null;
-function moreMenu(fromKey = false) {
-  if (closeSheet?.()) return;
-  const back = document.createElement('div');
-  back.className = 'sheet-back';
-  const u = session.user;
-  back.innerHTML = `<div class="sheet">
-    <div class="sheet-user">${avatar(u.username, 'lg')}<div><b>${esc(u.username)}</b><small>${esc(u.owner ? t('users.role.owner') : t('users.role.' + u.role))}</small></div></div>
-    ${session.config.absUrl ? `<a href="${esc(session.config.absUrl)}" target="_blank" rel="noopener">${icon.play}${esc(t('nav.audiobookshelf'))}</a>` : ''}
-    <a href="#/lists">${icon.list}${esc(t('nav.lists'))}</a>
-    ${isAdmin() ? `<a href="#/users">${icon.book}${esc(t('nav.users'))}</a><a href="#/settings">${icon.edit}${esc(t('nav.settings'))}</a>` : ''}
-    <div class="sheet-lang"><span>${esc(t('lang.label'))}</span><div class="lang-switch" role="group" aria-label="Language">${langSwitch()}</div></div>
-    <button id="sheetLogout">${icon.logout}${esc(t('nav.signOut'))}</button>
-  </div>`;
-  // Escape closes the sheet as a click outside does; focus goes back to the More button (#276)
-  const onKey = (e) => { if (e.key === 'Escape') close(); };
-  const close = () => {
-    document.removeEventListener('keydown', onKey);
-    closeSheet = null;
-    if (!back.isConnected) return false; // already gone (language switch, sign-out): open a new one
-    back.remove();
-    moreBtn.focus();
-    return true;
-  };
-  back.addEventListener('click', (e) => { if (e.target === back || e.target.closest('a')) close(); });
-  back.querySelector('#sheetLogout').addEventListener('click', () => { close(); signOut(); });
-  document.addEventListener('keydown', onKey);
-  closeSheet = close;
-  document.body.append(back);
-  // opened by keyboard: focus moves into the sheet, not left on the button behind it (#276)
-  if (fromKey) back.querySelector('a, button')?.focus();
-}
-
-function toastSignedIn() { toast(t('invite.alreadySignedIn')); }
-
-// Open requests waiting for approval, next to "Requests" for those who can approve them
-function showPending(n) {
-  document.querySelectorAll('.nav-count').forEach((el) => { el.textContent = n; el.hidden = !n; });
-}
-window.addEventListener('spokarr:pending', (e) => showPending(e.detail));
-function refreshPending() {
-  if (!can('manageRequests')) return showPending(0);
-  api('/api/requests').then((list) => showPending(list.filter((r) => r.status === 'pending').length)).catch(() => {});
-}
-
-// ---------- Router ----------
-async function route() {
-  if (!session.user) return;
-  stopBook();
-  stopRequests();
-  // a dialog belongs to the page it was opened on (back button, links in toasts);
-  // the More sheet goes too, now that the bottom nav stays tappable above it (#290)
-  document.querySelectorAll('.modal-back, .sheet-back').forEach((d) => d.remove());
-  const here = location.hash;
-  const h = here.replace(/^#/, '') || '/';
-  window.scrollTo(0, 0);
-  // the new page fades in (style.css); the requests page reports its own count
-  const v = view();
-  v.classList.remove('enter');
-  void v.offsetWidth;
-  v.classList.add('enter');
-  if (h !== '/requests') refreshPending();
-  try {
-    let m;
-    if ((m = h.match(/^\/?(?:\?(.*))?$/))) {
-      setActive('discover');
-      await pageDiscover(new URLSearchParams(m[1] || '').get('sort') || '');
-    }
-    else if ((m = h.match(/^\/list(?:\?(.*))?$/))) {
-      setActive('');
-      const sp = new URLSearchParams(m[1] || '');
-      await pageList(sp.get('kind') || '', sp.get('name') || '', sp.get('sort') || '');
-    }
-    else if ((m = h.match(/^\/row\/([a-z0-9]+)(?:\?(.*))?$/))) {
-      setActive('');
-      await pageRow(m[1], new URLSearchParams(m[2] || '').get('sort') || '');
-    }
-    else if ((m = h.match(/^\/search(?:\?(.*))?$/))) {
-      setActive('search');
-      const sp = new URLSearchParams(m[1] || '');
-      await pageSearch(sp.get('q') || '', sp.get('genre') || '', sp.get('sort') || '');
-    }
-    else if ((m = h.match(/^\/book\/([A-Z0-9]{10})$/))) { setActive(''); await pageBook(m[1]); }
-    else if (h.startsWith('/invite/')) { toastSignedIn(); location.hash = '#/'; }
-    else if (h === '/requests') { setActive('requests'); await pageRequests(); }
-    else if (h === '/lists') { setActive('lists'); await pageLists(); }
-    else if (h === '/users' && isAdmin()) { setActive('users'); await pageUsers(); }
-    else if ((m = h.match(/^\/settings(?:\/(\w+))?$/)) && isAdmin()) { setActive('settings'); await pageSettings(m[1]); }
-    else location.hash = '#/';
-  } catch (e) {
-    // the error of a page the user has left does not replace the page they are on now (#277)
-    if (location.hash === here) view().innerHTML = empty(icon.warn, errText(e));
+const api = async (path, opts = {}) => {
+  const method = String(opts.method || 'GET').toUpperCase();
+  const mutating = method !== 'GET' && method !== 'HEAD';
+  const r = await fetch(path, {
+    credentials: 'same-origin',
+    ...opts,
+    method,
+    headers: mutating ? { 'Content-Type': 'application/json' } : {},
+    body: mutating ? JSON.stringify(opts.body || {}) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const err = new Error(ERRORS[data.error] || data.params?.message || data.error || r.statusText);
+    err.code = data.error;
+    throw err;
   }
+  return data;
+};
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const cover = (src) => src || '/cover-placeholder.svg';
+const can = (perm) => status.user?.role === 'admin' || !!status.user?.permissions?.[perm];
+const ago = (iso) => {
+  const ms = Date.now() - new Date(iso || 0).getTime();
+  if (!iso || Number.isNaN(ms)) return '';
+  const m = Math.max(1, Math.round(ms / 60000));
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h} h ago`;
+  return `${Math.round(h / 24)} days ago`;
+};
+const statusLabel = (st) => ({
+  pending: 'Pending approval', searching: 'Searching', downloading: 'Downloading', processing: 'Importing',
+  available: 'Available', not_found: 'Not found', failed: 'Failed', declined: 'Declined',
+}[st] || st);
+const badge = (st, progress) => {
+  const state = st?.state || st;
+  if (!state) return '';
+  const extra = (progress || st?.progress) && ['downloading', 'processing'].includes(state) ? ` ${progress || st.progress}%` : '';
+  return `<span class="badge ${esc(state)}">${esc(statusLabel(state))}${extra}</span>`;
+};
+
+function setChrome(on) {
+  authBox.hidden = on;
+  appBox.hidden = !on;
+  document.getElementById('nav-users').hidden = status.user?.role !== 'admin';
+  document.getElementById('nav-settings').hidden = status.user?.role !== 'admin';
+  document.getElementById('admin-label').hidden = status.user?.role !== 'admin';
+  document.getElementById('who').textContent = status.user ? status.user.username : '';
+  document.getElementById('catalog-credit').textContent = `Catalog data from ${config.catalog || 'Hardcover'}`;
 }
 
-// Version in the sidebar links to its release notes; a newer release shows a badge
-const RELEASES = 'https://github.com/BlugDeg/Spokarr/releases';
-function renderUpdate() {
-  const st = session.status || {};
-  document.querySelectorAll('.version').forEach((el) => { el.textContent = 'v' + st.version; el.href = `${RELEASES}/tag/v${st.version}`; });
-  document.querySelectorAll('.update-badge').forEach((el) => {
-    const u = st.update;
-    el.hidden = !u;
-    if (u) { el.href = u.url; el.innerHTML = `${icon.download}<span>${esc(t('update.available', { version: u.version }))}</span>`; }
+function markNav() {
+  const hash = location.hash.replace(/^#/, '') || '/';
+  const key = hash.startsWith('/book') || hash.startsWith('/search') || hash.startsWith('/series') ? 'discover'
+    : hash.startsWith('/requests') || hash.startsWith('/manual') ? 'requests'
+      : hash.startsWith('/lists') ? 'lists'
+        : hash.startsWith('/author') ? 'authors'
+          : hash.startsWith('/users') ? 'users'
+            : hash.startsWith('/settings') ? 'settings'
+              : hash.startsWith('/more') ? 'more' : 'discover';
+  document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === key));
+}
+
+const mediaLabel = (media) => (media === 'audiobook' ? 'Audiobook' : 'Ebook');
+function formatBadges(book) {
+  const lib = book.library || {};
+  return `<div class="formats">${lib.ebook?.state === 'available' ? '<span class="badge available">ebook</span>' : ''}${lib.audiobook?.state === 'available' ? '<span class="badge available">audio</span>' : ''}</div>`;
+}
+
+function card(book) {
+  return `<a class="card" href="#/book/${esc(book.id)}">
+    <img src="${esc(cover(book.cover))}" alt="" loading="lazy" onerror="this.src='/cover-placeholder.svg'">
+    <div class="meta"><div class="title">${esc(book.title)}</div><div class="sub">${esc((book.authors || []).join(', '))}</div>${badge(book.status)}${formatBadges(book)}</div>
+  </a>`;
+}
+
+async function refreshStatus() {
+  status = await api('/api/status');
+  if (status.user) config = await api('/api/config').catch(() => ({}));
+}
+
+function authShell(title, subtitle, formHtml) {
+  return `<div class="auth"><div class="auth-card">
+    <div class="auth-brand"><img src="/logo.svg?v=greenleaf" alt="" width="52" height="52"><span>Leafarr</span></div>
+    <h1>${title}</h1>
+    <p class="muted">${subtitle}</p>
+    ${formHtml}
+  </div></div>`;
+}
+
+function renderSetup() {
+  setChrome(false);
+  authBox.hidden = false;
+  authBox.innerHTML = authShell('Create account', 'Create the owner account to start requesting books.', `
+    <form id="setup-form" class="auth-form">
+      <label class="field"><span>Username</span><input name="username" autocomplete="username" required autofocus></label>
+      <label class="field"><span>Password</span><input name="password" type="password" autocomplete="new-password" required></label>
+      <div class="err" id="form-err" hidden></div>
+      <button class="btn" type="submit">Create account</button>
+    </form>`);
+  document.getElementById('setup-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const errEl = document.getElementById('form-err');
+    try {
+      await api('/api/setup', { method: 'POST', body: { username: fd.get('username'), password: fd.get('password') } });
+      location.hash = '#/';
+      await boot();
+    } catch (err) { errEl.hidden = false; errEl.textContent = err.message; }
+  };
+}
+
+function renderLogin() {
+  setChrome(false);
+  authBox.hidden = false;
+  authBox.innerHTML = authShell('Sign in', 'Use your Leafarr account.', `
+    <form id="login-form" class="auth-form">
+      <label class="field"><span>Username</span><input name="username" autocomplete="username" required autofocus></label>
+      <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
+      <div class="err" id="form-err" hidden></div>
+      <button class="btn" type="submit">Sign in</button>
+      <button class="btn secondary" type="button" id="to-register">Create account</button>
+    </form>`);
+  document.getElementById('login-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const errEl = document.getElementById('form-err');
+    try {
+      await api('/api/auth/login', { method: 'POST', body: { username: fd.get('username'), password: fd.get('password') } });
+      await boot();
+    } catch (err) { errEl.hidden = false; errEl.textContent = err.message; }
+  };
+  document.getElementById('to-register').onclick = () => renderRegister();
+}
+
+function renderRegister() {
+  setChrome(false);
+  authBox.hidden = false;
+  authBox.innerHTML = authShell('Create account', 'Pick a username and password.', `
+    <form id="register-form" class="auth-form">
+      <label class="field"><span>Username</span><input name="username" autocomplete="username" required autofocus></label>
+      <label class="field"><span>Password</span><input name="password" type="password" autocomplete="new-password" required></label>
+      <label class="field"><span>Confirm password</span><input name="confirm" type="password" autocomplete="new-password" required></label>
+      <div class="err" id="form-err" hidden></div>
+      <button class="btn" type="submit">Create account</button>
+      <button class="btn secondary" type="button" id="to-login">Back to sign in</button>
+    </form>`);
+  document.getElementById('register-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const errEl = document.getElementById('form-err');
+    if (fd.get('password') !== fd.get('confirm')) {
+      errEl.hidden = false;
+      errEl.textContent = ERRORS.password_mismatch;
+      return;
+    }
+    try {
+      await api('/api/auth/register', { method: 'POST', body: { username: fd.get('username'), password: fd.get('password') } });
+      await boot();
+    } catch (err) { errEl.hidden = false; errEl.textContent = err.message; }
+  };
+  document.getElementById('to-login').onclick = () => renderLogin();
+}
+
+function rowsHtml(rows) {
+  return rows.map((r) => `<div class="row-head"><h2>${esc(r.title)}</h2><span class="count">${r.items.length}</span></div>
+    <div class="row">${r.items.map(card).join('') || '<p class="muted">Nothing here yet.</p>'}</div>`).join('');
+}
+
+async function renderDiscover() {
+  view.innerHTML = `<p class="muted">Loading catalog…</p>`;
+  const rows = await api('/api/discover');
+  view.innerHTML = rowsHtml(rows);
+}
+
+async function renderLists() {
+  view.innerHTML = `<h1>My lists</h1><p class="lead">Hardcover shelves for this account.</p><p class="muted">Loading lists…</p>`;
+  const rows = await api('/api/lists');
+  view.innerHTML = `<h1>My lists</h1><p class="lead">Hardcover shelves for this account.</p>` +
+    (rows.length ? rowsHtml(rows) : '<p class="muted">No Hardcover shelves yet. Add a token in Settings.</p>');
+}
+
+async function renderSearch(q = '', genre = '') {
+  view.innerHTML = `<h1>Search</h1><p class="lead">${q ? `Results for “${esc(q)}”` : 'Title, author, or ISBN.'}</p><div id="results"><p class="muted">${q || genre ? 'Searching…' : 'Type a title above.'}</p></div>`;
+  if (!q && !genre) return;
+  const [items, authors, series] = await Promise.all([
+    api(`/api/search?q=${encodeURIComponent(q)}&genre=${encodeURIComponent(genre)}`),
+    q ? api(`/api/authors?q=${encodeURIComponent(q)}`).catch(() => []) : [],
+    q ? api(`/api/series?q=${encodeURIComponent(q)}`).catch(() => []) : [],
+  ]);
+  const authorHtml = authors.length ? `<h2>Authors</h2><div class="author-grid">${authors.map(authorCard).join('')}</div>` : '';
+  const seriesHtml = series.length ? `<h2>Series</h2><div class="author-grid">${series.map(seriesCard).join('')}</div>` : '';
+  document.getElementById('results').innerHTML = `${authorHtml}${seriesHtml}<h2>Books</h2>` + (items.length ? `<div class="grid">${items.map(card).join('')}</div>` : '<p class="muted">No matches.</p>');
+}
+
+const authorIdOf = (author) => author.foreignId || author.id;
+function authorCard(author) {
+  return `<a class="author-card" href="#/author/${esc(authorIdOf(author))}">
+    <img src="${esc(cover(author.image))}" alt="" onerror="this.src='/cover-placeholder.svg'">
+    <div><strong>${esc(author.name)}</strong><div class="muted">${esc(author.booksCount || 0)} books</div></div>
+  </a>`;
+}
+function seriesCard(series) {
+  return `<a class="author-card" href="#/series/${esc(series.id)}">
+    <img src="/cover-placeholder.svg" alt="">
+    <div><strong>${esc(series.name)}</strong><div class="muted">${esc(series.author || '')}${series.booksCount ? ` · ${esc(series.booksCount)} books` : ''}</div></div>
+  </a>`;
+}
+
+function bulkButtons(kind) {
+  if (!can('request')) return '';
+  return `<div class="actions">
+    <button class="btn" data-bulk="ebook">Request all ebooks</button>
+    <button class="btn secondary" data-bulk="audiobook">Request all audiobooks</button>
+    <button class="btn secondary" data-bulk="both">Request both formats</button>
+  </div>`;
+}
+
+async function renderAuthors(q = '') {
+  const watches = await api('/api/watches');
+  view.innerHTML = `<h1>Authors</h1>
+    <p class="lead">Request every book by an author, or watch for new books.</p>
+    <form class="search" id="author-search"><input id="author-q" type="search" placeholder="Search authors" value="${esc(q)}"></form>
+    <h2>Watching for new books</h2>
+    <div id="watch-list">${watches.map((w) => `<div class="author-card">
+      <img src="/cover-placeholder.svg" alt="">
+      <div><a class="series-link" href="#/author/${esc(w.authorId)}"><strong>${esc(w.authorName)}</strong></a>
+      <div class="muted">${esc((w.mediaTypes || []).join(', '))} · ${esc(w.requestedBy?.username || '')}</div></div>
+      <button class="btn secondary" data-unwatch="${esc(w.id)}">Stop</button>
+    </div>`).join('') || '<p class="muted">No author watches yet.</p>'}</div>
+    <h2>Search</h2><div id="author-results"><p class="muted">${q ? 'Searching…' : 'Search for an author.'}</p></div>`;
+  document.getElementById('author-search').onsubmit = (e) => {
+    e.preventDefault();
+    location.hash = `#/authors?q=${encodeURIComponent(document.getElementById('author-q').value.trim())}`;
+  };
+  view.querySelectorAll('[data-unwatch]').forEach((b) => b.onclick = async () => {
+    await api(`/api/watches/${b.dataset.unwatch}`, { method: 'DELETE' });
+    renderAuthors(q);
+  });
+  if (!q) return;
+  const authors = await api(`/api/authors?q=${encodeURIComponent(q)}`);
+  document.getElementById('author-results').innerHTML = authors.length ? `<div class="author-grid">${authors.map(authorCard).join('')}</div>` : '<p class="muted">No authors found.</p>';
+}
+
+async function renderAuthor(id) {
+  view.innerHTML = `<p class="muted">Loading author…</p>`;
+  const author = await api(`/api/author/${id}`);
+  view.innerHTML = `<div class="author-hero">
+      <img src="${esc(cover(author.image))}" alt="" onerror="this.src='/cover-placeholder.svg'">
+      <div>
+        <h1>${esc(author.name)}</h1>
+        <p class="muted">${esc(author.booksCount || author.books?.length || 0)} books</p>
+        <p>${esc(author.overview || 'No biography.')}</p>
+        ${bulkButtons('author')}
+        ${can('request') ? `<div class="actions">
+          ${author.watch ? `<button class="btn secondary" id="unwatch-btn">Stop watching for new books</button>` : `<button class="btn secondary" id="watch-ebook">Watch new ebooks</button><button class="btn secondary" id="watch-audio">Watch new audiobooks</button><button class="btn secondary" id="watch-both">Watch both formats</button>`}
+        </div>` : ''}
+      </div>
+    </div>
+    <h2>Books</h2>
+    <div class="grid">${(author.books || []).map(card).join('') || '<p class="muted">No books listed.</p>'}</div>`;
+  view.querySelectorAll('[data-bulk]').forEach((b) => b.onclick = async () => {
+    if (!confirm(`Request missing ${b.dataset.bulk === 'both' ? 'ebooks and audiobooks' : b.dataset.bulk + 's'} by ${author.name}? This can create many requests.`)) return;
+    b.disabled = true;
+    try {
+      const r = await api('/api/requests/author', { method: 'POST', body: { authorId: id, mediaType: b.dataset.bulk } });
+      alert(`Requested ${r.created}. Skipped ${r.skipped} already requested or available.`);
+      await renderAuthor(id);
+    } catch (err) { alert(err.message); b.disabled = false; }
+  });
+  const watch = async (mediaType) => {
+    await api('/api/watches', { method: 'POST', body: { authorId: id, mediaType } });
+    await renderAuthor(id);
+  };
+  const watchEbook = document.getElementById('watch-ebook');
+  if (watchEbook) watchEbook.onclick = () => watch('ebook');
+  const watchAudio = document.getElementById('watch-audio');
+  if (watchAudio) watchAudio.onclick = () => watch('audiobook');
+  const watchBoth = document.getElementById('watch-both');
+  if (watchBoth) watchBoth.onclick = () => watch('both');
+  const unwatchBtn = document.getElementById('unwatch-btn');
+  if (unwatchBtn) unwatchBtn.onclick = async () => {
+    await api(`/api/watches/${author.watch.id}`, { method: 'DELETE' });
+    await renderAuthor(id);
+  };
+}
+
+async function renderSeries(id) {
+  view.innerHTML = `<p class="muted">Loading series…</p>`;
+  const series = await api(`/api/series/${id}`);
+  view.innerHTML = `<h1>${esc(series.name)}</h1>
+    <p class="lead">${series.authorId ? `<a class="series-link" href="#/author/${esc(series.authorId)}">${esc(series.author)}</a>` : esc(series.author || '')}${series.booksCount ? ` · ${esc(series.books.length)} books` : ''}</p>
+    <p>${esc(series.overview || '')}</p>
+    ${bulkButtons('series')}
+    <div class="grid">${(series.books || []).map(card).join('') || '<p class="muted">No books listed.</p>'}</div>`;
+  view.querySelectorAll('[data-bulk]').forEach((b) => b.onclick = async () => {
+    if (!confirm(`Request missing ${b.dataset.bulk === 'both' ? 'ebooks and audiobooks' : b.dataset.bulk + 's'} in ${series.name}?`)) return;
+    b.disabled = true;
+    try {
+      const r = await api('/api/requests/series', { method: 'POST', body: { seriesId: id, mediaType: b.dataset.bulk } });
+      alert(`Requested ${r.created}. Skipped ${r.skipped} already requested or available.`);
+      await renderSeries(id);
+    } catch (err) { alert(err.message); b.disabled = false; }
   });
 }
 
-async function start() {
-  session.status = await api('/api/status').catch(() => ({ setupRequired: false }));
-  session.user = session.status.user || null;
-  if (!session.user) {
-    // a dialog or the More sheet of the ended session must not cover the login (#274)
-    document.querySelectorAll('.modal-back, .sheet-back').forEach((d) => d.remove());
-    app.hidden = true;
-    authRoot.hidden = false;
-    const inv = location.hash.match(/^#\/invite\/([a-f0-9]{48})$/);
-    if (inv && !session.status.setupRequired) renderInvite(authRoot, inv[1], start);
-    else renderLogin(authRoot, start);
-    return;
-  }
-  session.config = await api('/api/config').catch(() => ({}));
-  authRoot.hidden = true;
-  authRoot.innerHTML = '';
-  app.hidden = false;
-  renderUserChip();
-  renderUpdate();
-  route();
+async function renderBook(id, editionFromHash = '', mediaFromHash = 'ebook') {
+  view.innerHTML = `<p class="muted">Loading book…</p>`;
+  const mediaType = mediaFromHash === 'audiobook' ? 'audiobook' : 'ebook';
+  const qs = new URLSearchParams();
+  if (editionFromHash) qs.set('edition', editionFromHash);
+  qs.set('media', mediaType);
+  const book = await api(`/api/book/${id}?${qs}`);
+  let editionId = editionFromHash || book.editionId || book.request?.book?.editionId || '';
+  const req = book.requests?.[mediaType] || book.request;
+  const lib = book.library?.[mediaType];
+  const draw = () => {
+    const bookQs = (media) => {
+      const next = new URLSearchParams();
+      if (editionId) next.set('edition', editionId);
+      next.set('media', media);
+      return `#/book/${id}?${next}`;
+    };
+    view.innerHTML = `<div class="book">
+      <div class="book-hero">
+        <img class="cover" src="${esc(cover(book.cover))}" alt="" onerror="this.src='/cover-placeholder.svg'">
+        <div>
+          <div class="chips">${badge(lib || req?.status, req?.progress)}${book.language ? `<span class="badge">${esc(book.language)}</span>` : ''}${book.year ? `<span class="badge">${esc(book.year)}</span>` : ''}${book.library?.ebook?.state === 'available' ? '<span class="badge available">ebook</span>' : ''}${book.library?.audiobook?.state === 'available' ? '<span class="badge available">audio</span>' : ''}</div>
+          <h1>${esc(book.title)}</h1>
+          ${book.series?.title ? `<p class="facts">${book.series.id ? `<a class="series-link" href="#/series/${esc(book.series.id)}">${esc(book.series.title)}</a>` : esc(book.series.title)}${book.series.seq ? `, Book ${esc(book.series.seq)}` : ''}</p>` : ''}
+          <p class="facts">by ${(book.authors || []).map((name, i) => book.authorIds?.[i] ? `<a class="series-link" href="#/author/${esc(book.authorIds[i])}">${esc(name)}</a>` : esc(name)).join(', ') || 'Unknown'}${book.pages ? ` · ${esc(book.pages)} pages` : ''}${book.year ? ` · ${esc(book.year)}` : ''}</p>
+          <div class="format-pick">
+            <button type="button" data-media="ebook" class="${mediaType === 'ebook' ? 'active' : ''}">Ebook</button>
+            <button type="button" data-media="audiobook" class="${mediaType === 'audiobook' ? 'active' : ''}">Audiobook</button>
+          </div>
+          ${req?.requestedBy ? `<p class="muted">Requested by ${esc(req.requestedBy.username)} · ${esc(ago(req.createdAt))}</p>` : ''}
+          ${req?.message ? `<p class="err">${esc(ERRORS[req.message.code] || req.message.code || '')}</p>` : ''}
+          <div class="actions">
+            ${lib?.state !== 'available' && (!req || ['declined', 'failed', 'not_found'].includes(req.status)) && can('request') ? `<button class="btn" id="request-btn">Request ${mediaLabel(mediaType).toLowerCase()}</button>` : ''}
+            ${can('manageRequests') && req?.status === 'pending' ? `<button class="btn ok" id="approve-btn">Approve</button><button class="btn secondary" id="decline-btn">Decline</button>` : ''}
+            ${can('manageRequests') && !config.chaptarr ? `<button class="btn secondary" id="releases-btn">View ${mediaLabel(mediaType).toLowerCase()} releases</button>` : ''}
+            ${can('request') && book.series?.id ? `<button class="btn secondary" id="series-btn">Request series</button>` : ''}
+            ${can('request') && book.authorIds?.[0] ? `<a class="btn secondary" href="#/author/${esc(book.authorIds[0])}">Author books</a>` : ''}
+          </div>
+        </div>
+      </div>
+      <div>
+        <h2>Description</h2>
+        <p>${esc(book.description || 'No description.')}</p>
+        <h2>Editions</h2>
+        <div class="editions">${(book.editions || []).map((ed) => `<div class="edition ${ed.id === editionId ? 'active' : ''}" data-ed="${esc(ed.id)}">
+          <div><strong>${esc(ed.title)}</strong><div class="muted">${esc([ed.language, ed.format, ed.publisher, ed.year, ed.isbn].filter(Boolean).join(' · '))}</div></div>
+          ${ed.ebook ? '<span class="badge available">ebook</span>' : ''}${ed.audiobook ? '<span class="badge available">audio</span>' : ''}
+        </div>`).join('') || '<p class="muted">No editions listed.</p>'}</div>
+        <div id="releases"></div>
+      </div>
+      <aside class="meta-card">
+        <div><span>Series</span><strong>${book.series?.id ? `<a class="series-link" href="#/series/${esc(book.series.id)}">${esc(book.series.title)}</a>` : esc(book.series?.title || '—')}</strong></div>
+        <div><span>Author</span><strong>${book.authorIds?.[0] ? `<a class="series-link" href="#/author/${esc(book.authorIds[0])}">${esc((book.authors || []).join(', ') || '—')}</a>` : esc((book.authors || []).join(', ') || '—')}</strong></div>
+        <div><span>Pages</span><strong>${esc(book.pages || '—')}</strong></div>
+        <div><span>Released</span><strong>${esc(book.year || '—')}</strong></div>
+        <div><span>ISBN</span><strong>${esc(book.isbn || '—')}</strong></div>
+        <div><span>Rating</span><strong>${book.rating ? `★ ${Number(book.rating).toFixed(1)}` : '—'}</strong></div>
+      </aside>
+    </div>`;
+    view.querySelectorAll('[data-media]').forEach((el) => el.onclick = () => { location.hash = bookQs(el.dataset.media); });
+    view.querySelectorAll('.edition').forEach((el) => el.onclick = () => {
+      const next = new URLSearchParams();
+      next.set('edition', el.dataset.ed);
+      next.set('media', mediaType);
+      location.hash = `#/book/${id}?${next}`;
+    });
+    const reqBtn = document.getElementById('request-btn');
+    if (reqBtn) reqBtn.onclick = async () => {
+      reqBtn.disabled = true;
+      try { await api('/api/requests', { method: 'POST', body: { bookId: id, editionId, mediaType } }); await renderBook(id, editionId, mediaType); }
+      catch (err) { alert(err.message); reqBtn.disabled = false; }
+    };
+    const approveBtn = document.getElementById('approve-btn');
+    if (approveBtn) approveBtn.onclick = async () => { await api(`/api/requests/${req.id}/approve`, { method: 'POST', body: {} }); await renderBook(id, editionId, mediaType); };
+    const declineBtn = document.getElementById('decline-btn');
+    if (declineBtn) declineBtn.onclick = async () => { await api(`/api/requests/${req.id}/decline`, { method: 'POST', body: {} }); await renderBook(id, editionId, mediaType); };
+    const relBtn = document.getElementById('releases-btn');
+    if (relBtn) relBtn.onclick = () => showReleases(id, mediaType);
+    const seriesBtn = document.getElementById('series-btn');
+    if (seriesBtn) seriesBtn.onclick = async () => {
+      if (!confirm(`Request every missing ${mediaLabel(mediaType).toLowerCase()} in ${book.series.title}?`)) return;
+      seriesBtn.disabled = true;
+      try {
+        const r = await api('/api/requests/series', { method: 'POST', body: { seriesId: book.series.id, mediaType } });
+        alert(`Requested ${r.created}. Skipped ${r.skipped} already requested or available.`);
+        await renderBook(id, editionId, mediaType);
+      } catch (err) { alert(err.message); seriesBtn.disabled = false; }
+    };
+  };
+  draw();
 }
 
-document.getElementById('searchForm').addEventListener('submit', (e) => {
-  e.preventDefault();
-  searchInput.blur();
-  location.hash = '#/search?q=' + encodeURIComponent(searchInput.value.trim());
-});
-let typing;
-searchInput.addEventListener('input', () => {
-  clearTimeout(typing);
-  const q = searchInput.value.trim();
-  if (q.length < 3) return;
-  typing = setTimeout(() => { location.hash = '#/search?q=' + encodeURIComponent(q); }, 600);
-});
-const moreBtn = document.getElementById('moreBtn');
-moreBtn.addEventListener('click', () => moreMenu());
-// it is a link with role=button: Enter and Space open it as on a real button (#276)
-moreBtn.addEventListener('keydown', (e) => {
-  if (e.key !== 'Enter' && e.key !== ' ') return;
-  e.preventDefault();
-  moreMenu(true);
-});
-window.addEventListener('hashchange', () => {
-  // the user went somewhere else: the search they were typing must not pull them back (#277)
-  clearTimeout(typing);
-  return session.user ? route() : start();
-});
-window.addEventListener('spokarr:signedout', () => { if (session.user) { session.user = null; start(); } });
+async function showReleases(id, mediaType = 'ebook') {
+  const box = document.getElementById('releases');
+  box.innerHTML = '<p class="muted">Searching indexers…</p>';
+  try {
+    const rel = await api(`/api/book/${id}/releases?media=${encodeURIComponent(mediaType)}`);
+    box.innerHTML = `<h2>${mediaLabel(mediaType)} releases</h2>` + (rel.map((r) => `<div class="panel release">
+      <strong>${esc(r.title)}</strong>
+      <div class="muted">${esc(r.indexer)} · ${esc(r.protocol)} · score ${r.score} · ${r.format || 'unknown format'} ${r.ok ? '· automatic pick' : ''}</div>
+      <div class="muted">${esc([...(r.plus || []), ...(r.minus || [])].join(', '))}</div>
+      <button class="btn secondary" data-guid="${esc(r.guid)}">Download</button>
+    </div>`).join('') || '<p class="muted">No releases found.</p>');
+    box.querySelectorAll('[data-guid]').forEach((b) => b.onclick = async () => {
+      await api(`/api/book/${id}/download`, { method: 'POST', body: { guid: b.dataset.guid, mediaType } });
+      location.hash = '#/requests';
+    });
+  } catch (err) { box.innerHTML = `<p class="err">${esc(err.message)}</p>`; }
+}
 
-applyStaticTexts();
-start();
+function requestBucket(r) {
+  if (r.status === 'pending') return 'pending';
+  if (['searching', 'downloading', 'processing'].includes(r.status)) return 'progress';
+  if (r.status === 'available') return 'available';
+  if (['not_found', 'failed', 'declined'].includes(r.status)) return 'problems';
+  return 'all';
+}
+
+async function renderRequests() {
+  const list = await api('/api/requests');
+  const pending = list.filter((r) => r.status === 'pending').length;
+  const count = document.getElementById('pending-count');
+  count.hidden = !pending;
+  count.textContent = pending;
+  const mine = list.filter((r) => r.requestedBy?.id === status.user.id);
+  const counts = {
+    all: list.length,
+    pending: list.filter((r) => requestBucket(r) === 'pending').length,
+    progress: list.filter((r) => requestBucket(r) === 'progress').length,
+    available: list.filter((r) => requestBucket(r) === 'available').length,
+    problems: list.filter((r) => requestBucket(r) === 'problems').length,
+    mine: mine.length,
+  };
+  const shown = list.filter((r) => requestFilter === 'all' || (requestFilter === 'mine' ? r.requestedBy?.id === status.user.id : requestBucket(r) === requestFilter));
+  view.innerHTML = `<h1>Requests</h1>
+    <div class="filters">
+      ${[['all', 'All'], ['pending', 'Pending'], ['progress', 'In progress'], ['available', 'Available'], ['problems', 'Problems'], ['mine', 'Mine']].map(([id, label]) =>
+        `<button type="button" data-filter="${id}" class="${requestFilter === id ? 'active' : ''}">${label} ${counts[id]}</button>`).join('')}
+    </div>
+    <div class="actions"><a class="btn secondary" href="#/manual">Manual request</a></div>
+    ${shown.map((r) => `<div class="req">
+      <img src="${esc(cover(r.book?.cover))}" alt="" onerror="this.src='/cover-placeholder.svg'">
+      <div>
+        <strong>${esc(r.book?.title)}</strong>
+        <div class="muted">${esc((r.book?.authors || []).join(', '))} · ${esc(mediaLabel(r.mediaType))}</div>
+        <div class="muted">${esc(r.requestedBy?.username || '')} · ${esc(ago(r.createdAt))}${r.release ? ` · ${esc(r.release.title)}` : ''}</div>
+      </div>
+      <div class="side">
+        ${badge(r.status, r.progress)}
+        <div class="actions">
+          ${can('manageRequests') && r.status === 'pending' ? `<button class="btn ok" data-approve="${r.id}">Approve</button><button class="btn secondary" data-decline="${r.id}">Decline</button>` : ''}
+          ${can('manageRequests') && ['not_found', 'failed'].includes(r.status) ? `<button class="btn secondary" data-retry="${r.id}">Search again</button>` : ''}
+          <button class="btn secondary" data-del="${r.id}">Delete</button>
+        </div>
+      </div>
+    </div>`).join('') || '<p class="muted">No requests yet.</p>'}`;
+  view.querySelectorAll('[data-filter]').forEach((b) => b.onclick = () => { requestFilter = b.dataset.filter; renderRequests(); });
+  view.querySelectorAll('[data-approve]').forEach((b) => b.onclick = async () => { await api(`/api/requests/${b.dataset.approve}/approve`, { method: 'POST', body: {} }); renderRequests(); });
+  view.querySelectorAll('[data-decline]').forEach((b) => b.onclick = async () => { await api(`/api/requests/${b.dataset.decline}/decline`, { method: 'POST', body: {} }); renderRequests(); });
+  view.querySelectorAll('[data-retry]').forEach((b) => b.onclick = async () => { await api(`/api/requests/${b.dataset.retry}/retry`, { method: 'POST', body: {} }); renderRequests(); });
+  view.querySelectorAll('[data-del]').forEach((b) => b.onclick = async () => { await api(`/api/requests/${b.dataset.del}`, { method: 'DELETE' }); renderRequests(); });
+}
+
+async function renderManual() {
+  view.innerHTML = `<h1>Manual request</h1><p class="lead">For a book the catalog does not list, or a specific ISBN.</p>
+    <form class="panel" id="manual-form">
+      <div class="two"><div><label>Title</label><input name="title" required></div><div><label>Author</label><input name="author"></div></div>
+      <div class="two"><div><label>ISBN</label><input name="isbn"></div><div><label>Search term</label><input name="q" placeholder="Optional indexer query"></div></div>
+      <label>Format</label><select name="mediaType"><option value="ebook">Ebook</option><option value="audiobook">Audiobook</option></select>
+      <div class="actions"><button class="btn" type="submit">Request</button>${can('manageRequests') && !config.chaptarr ? '<button class="btn secondary" type="button" id="manual-search">Search releases</button>' : ''}</div>
+    </form><div id="manual-rel"></div>`;
+  document.getElementById('manual-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api('/api/requests/manual', { method: 'POST', body: { title: fd.get('title'), author: fd.get('author'), isbn: fd.get('isbn'), mediaType: fd.get('mediaType') } });
+    location.hash = '#/requests';
+  };
+  const searchBtn = document.getElementById('manual-search');
+  if (searchBtn) searchBtn.onclick = async () => {
+    const fd = new FormData(document.getElementById('manual-form'));
+    const rel = await api('/api/requests/manual/search', { method: 'POST', body: { title: fd.get('title'), author: fd.get('author'), isbn: fd.get('isbn'), q: fd.get('q'), mediaType: fd.get('mediaType') } });
+    document.getElementById('manual-rel').innerHTML = rel.map((r) => `<div class="panel release"><strong>${esc(r.title)}</strong><div class="muted">${esc(r.indexer)} · score ${r.score}</div></div>`).join('') || '<p class="muted">No releases.</p>';
+  };
+}
+
+async function renderUsers() {
+  const users = await api('/api/users');
+  view.innerHTML = `<h1>Users</h1>
+    <form class="panel" id="user-form"><h2>Add a user</h2>
+      <div class="two"><div><label>Username</label><input name="username" required></div><div><label>Password</label><input name="password" type="password" required></div></div>
+      <div class="actions"><button class="btn" type="submit">Add user</button></div>
+    </form>
+    ${users.map((u) => `<div class="user-card">
+      <div class="avatar">${esc((u.username || '?').slice(0, 1).toUpperCase())}</div>
+      <div>
+        <strong>${esc(u.username)}</strong> ${u.owner ? '<span class="badge">Owner</span>' : `<span class="badge">${esc(u.role)}</span>`}
+        <div class="muted">Local user · Last sign-in: ${esc(u.lastLogin ? ago(u.lastLogin) : 'never')}</div>
+        <div>${u.permissions?.request ? '<span class="perm">Request books</span>' : ''}${u.permissions?.autoApprove ? '<span class="perm">Auto-approve</span>' : ''}${u.permissions?.manageRequests ? '<span class="perm">Manage requests</span>' : ''}</div>
+      </div>
+      <div>
+        <div class="muted">${u.requestCount || 0} Requests</div>
+        ${u.owner ? '' : `<button class="btn secondary" data-admin="${u.id}">${u.role === 'admin' ? 'Make user' : 'Make admin'}</button>`}
+      </div>
+    </div>`).join('')}`;
+  document.getElementById('user-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api('/api/users', { method: 'POST', body: { username: fd.get('username'), password: fd.get('password') } });
+    renderUsers();
+  };
+  view.querySelectorAll('[data-admin]').forEach((b) => b.onclick = async () => {
+    const u = users.find((x) => x.id === b.dataset.admin);
+    await api(`/api/users/${u.id}`, { method: 'PUT', body: { role: u.role === 'admin' ? 'user' : 'admin' } });
+    renderUsers();
+  });
+}
+
+function field(name, label, value, type = 'text') {
+  return `<label>${label}</label><input name="${name}" type="${type}" value="${esc(value || '')}">`;
+}
+
+async function renderSettings() {
+  const s = await api('/api/settings');
+  const tabs = [['general', 'General'], ['hardcover', 'Hardcover'], ['chaptarr', 'Chaptarr'], ['downloads', 'Download clients'], ['indexers', 'Indexers'], ['notifications', 'Notifications'], ['about', 'About']];
+  const ch = s.chaptarr || {};
+  const profileOptions = (list, selected, type) => (list || []).filter((p) => !type || String(p.profileType) === String(type) || p.profileType === type).map((p) => `<option value="${p.id}" ${Number(selected) === Number(p.id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+  const rootOptions = (list, selected) => (list || []).map((f) => `<option value="${esc(f.path)}" ${f.path === selected ? 'selected' : ''}>${esc(f.name || f.path)}</option>`).join('');
+  view.innerHTML = `<h1>Settings</h1>
+    <div class="tabs">${tabs.map(([id, label]) => `<button type="button" data-tab="${id}" class="${settingsTab === id ? 'active' : ''}">${label}</button>`).join('')}</div>
+    <form id="settings-form">
+      <div class="panel" data-pane="general" ${settingsTab === 'general' ? '' : 'hidden'}><h2>General</h2>
+        ${field('appUrl', 'Leafarr address', s.general.appUrl, 'url')}
+        ${field('contentLanguage', 'Preferred language', s.general.contentLanguage)}
+        ${field('retryHours', 'Search again every (hours)', s.general.retryHours, 'number')}
+        ${field('stallHours', 'Stall after (hours)', s.general.stallHours, 'number')}
+        <label>Discover genres</label><input name="discoverGenres" type="text" value="${esc((s.general.discoverGenres || []).join(', '))}">
+        <label>Folder template</label><input name="folderTemplate" type="text" value="${esc(s.library.folderTemplate)}">
+        <p class="muted">Ebook folder: ${esc(s.libraryDir)}</p>
+        <p class="muted">Audiobook folder: ${esc(s.audiobookDir)}</p>
+      </div>
+      <div class="panel" data-pane="hardcover" ${settingsTab === 'hardcover' ? '' : 'hidden'}><h2>Hardcover</h2>
+        <label class="check"><input type="checkbox" name="hardcoverOn" ${s.hardcover?.enabled ? 'checked' : ''}> Use Hardcover for search and Discover</label>
+        ${field('hardcoverToken', s.hardcover?.hasApiToken ? 'API token (leave blank to keep)' : 'API token', '')}
+        <button class="btn secondary" type="button" id="test-hardcover">Test</button> <span id="hardcover-test"></span>
+      </div>
+      <div class="panel" data-pane="chaptarr" ${settingsTab === 'chaptarr' ? '' : 'hidden'}><h2>Chaptarr</h2>
+        <label class="check"><input type="checkbox" name="chaptarrOn" ${ch.enabled ? 'checked' : ''}> Send approved requests to Chaptarr</label>
+        ${field('chaptarrUrl', 'Address', ch.url, 'url')}
+        ${field('chaptarrKey', ch.hasApiKey ? 'API key (leave blank to keep)' : 'API key', '')}
+        <label>Ebook folder</label><select name="chaptarrEbookRoot"><option value="${esc(ch.ebookRoot || '')}">${esc(ch.ebookRoot || 'Detect on test')}</option></select>
+        <label>Audiobook folder</label><select name="chaptarrAudioRoot"><option value="${esc(ch.audiobookRoot || '')}">${esc(ch.audiobookRoot || 'Detect on test')}</option></select>
+        <label>Ebook quality profile</label><select name="chaptarrEbookQuality"><option value="${esc(ch.ebookQualityProfileId || '')}">${esc(ch.ebookQualityProfileId || 'Detect on test')}</option></select>
+        <label>Audiobook quality profile</label><select name="chaptarrAudioQuality"><option value="${esc(ch.audiobookQualityProfileId || '')}">${esc(ch.audiobookQualityProfileId || 'Detect on test')}</option></select>
+        <label>Ebook metadata profile</label><select name="chaptarrEbookMeta"><option value="${esc(ch.ebookMetadataProfileId || '')}">${esc(ch.ebookMetadataProfileId || 'Detect on test')}</option></select>
+        <label>Audiobook metadata profile</label><select name="chaptarrAudioMeta"><option value="${esc(ch.audiobookMetadataProfileId || '')}">${esc(ch.audiobookMetadataProfileId || 'Detect on test')}</option></select>
+        <p class="muted">Chaptarr searches, downloads, and imports the requested format. Download clients and indexers stay available when Chaptarr is off.</p>
+        <button class="btn secondary" type="button" id="test-chaptarr">Test</button> <span id="chaptarr-test"></span>
+      </div>
+      <div data-pane="downloads" ${settingsTab === 'downloads' ? '' : 'hidden'}>
+        <div class="panel"><h2>SABnzbd</h2>
+          <label class="check"><input type="checkbox" name="sabOn" ${s.sab.enabled ? 'checked' : ''}> Enabled</label>
+          ${field('sabUrl', 'Address', s.sab.url, 'url')}
+          ${field('sabKey', s.sab.hasApiKey ? 'API key (leave blank to keep)' : 'API key', '')}
+          ${field('sabCat', 'Category', s.sab.category)}
+          ${field('sabFrom', 'Remote path', s.sab.pathFrom)}
+          ${field('sabTo', 'Leafarr path', s.sab.pathTo)}
+        </div>
+        <div class="panel"><h2>qBittorrent</h2>
+          <label class="check"><input type="checkbox" name="qbitOn" ${s.qbit.enabled ? 'checked' : ''}> Enabled</label>
+          ${field('qbitUrl', 'Address', s.qbit.url, 'url')}
+          ${field('qbitUser', 'Username', s.qbit.username)}
+          ${field('qbitPass', s.qbit.hasPassword ? 'Password (leave blank to keep)' : 'Password', '', 'password')}
+          ${field('qbitCat', 'Category', s.qbit.category)}
+          ${field('qbitFrom', 'Remote path', s.qbit.pathFrom)}
+          ${field('qbitTo', 'Leafarr path', s.qbit.pathTo)}
+        </div>
+        <div class="panel"><h2>NZBGet</h2>
+          <label class="check"><input type="checkbox" name="nzbOn" ${s.nzbget.enabled ? 'checked' : ''}> Enabled</label>
+          ${field('nzbUrl', 'Address', s.nzbget.url, 'url')}
+          ${field('nzbUser', 'Username', s.nzbget.username)}
+          ${field('nzbPass', s.nzbget.hasPassword ? 'Password (leave blank to keep)' : 'Password', '', 'password')}
+        </div>
+        <div class="panel"><h2>Transmission</h2>
+          <label class="check"><input type="checkbox" name="trOn" ${s.transmission.enabled ? 'checked' : ''}> Enabled</label>
+          ${field('trUrl', 'Address', s.transmission.url, 'url')}
+          ${field('trUser', 'Username', s.transmission.username)}
+          ${field('trPass', s.transmission.hasPassword ? 'Password (leave blank to keep)' : 'Password', '', 'password')}
+        </div>
+      </div>
+      <div data-pane="indexers" ${settingsTab === 'indexers' ? '' : 'hidden'}>
+        <div class="panel"><h2>Prowlarr</h2>
+          <label class="check"><input type="checkbox" name="prowlarrOn" ${s.prowlarr.enabled ? 'checked' : ''}> Enabled</label>
+          ${field('prowlarrUrl', 'Address', s.prowlarr.url, 'url')}
+          ${field('prowlarrKey', s.prowlarr.hasApiKey ? 'API key (leave blank to keep)' : 'API key', '')}
+          ${field('prowlarrCats', 'Ebook categories', s.prowlarr.categories)}
+          ${field('prowlarrAudioCats', 'Audiobook categories', s.prowlarr.audioCategories || '3030,3000')}
+          <p class="muted">Comma-separated. 7020 = ebooks, 3030 = audiobooks in the Newznab standard.</p>
+          <button class="btn secondary" type="button" id="test-prowlarr">Test</button>
+        </div>
+        <div class="panel"><h2>Newznab indexer</h2>
+          ${field('ixName', 'Name', s.indexers[0]?.name || '')}
+          ${field('ixUrl', 'Newznab URL', s.indexers[0]?.url || '', 'url')}
+          ${field('ixKey', s.indexers[0]?.hasApiKey ? 'API key (leave blank to keep)' : 'API key', '')}
+          ${field('ixCat', 'Ebook categories', s.indexers[0]?.categories || '7020')}
+          ${field('ixAudioCat', 'Audiobook categories', s.indexers[0]?.audioCategories || '3030,3000')}
+        </div>
+      </div>
+      <div class="panel" data-pane="notifications" ${settingsTab === 'notifications' ? '' : 'hidden'}><h2>Notifications</h2>
+        <label class="check"><input type="checkbox" name="discordOn" ${s.notifications.discord.enabled ? 'checked' : ''}> Discord</label>
+        ${field('discordHook', s.notifications.discord.hasWebhook ? 'Webhook (leave blank to keep)' : 'Webhook', '', 'url')}
+        <label class="check"><input type="checkbox" name="ntfyOn" ${s.notifications.ntfy.enabled ? 'checked' : ''}> ntfy</label>
+        ${field('ntfyTopic', 'Topic', s.notifications.ntfy.topic)}
+      </div>
+      <div class="panel" data-pane="about" ${settingsTab === 'about' ? '' : 'hidden'}><h2>About</h2>
+        <p>Leafarr ${esc(status.version)} requests ebooks and audiobooks.</p>
+        <p class="muted">Ebook folder: ${esc(s.libraryDir)}</p>
+        <p class="muted">Audiobook folder: ${esc(s.audiobookDir)}</p>
+        <h2>Log</h2><pre id="log" class="muted" style="white-space:pre-wrap"></pre>
+      </div>
+      <div class="actions"><button class="btn" type="submit">Save changes</button></div>
+      <div id="settings-msg"></div>
+    </form>`;
+  view.querySelectorAll('[data-tab]').forEach((b) => b.onclick = () => { settingsTab = b.dataset.tab; renderSettings(); });
+  document.getElementById('settings-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const body = {
+      general: {
+        appUrl: fd.get('appUrl'), contentLanguage: fd.get('contentLanguage'),
+        retryHours: Number(fd.get('retryHours')), stallHours: Number(fd.get('stallHours')),
+        discoverGenres: String(fd.get('discoverGenres') || '').split(/[;,]/).map((x) => x.trim()).filter(Boolean),
+      },
+      library: { folderTemplate: fd.get('folderTemplate') },
+      hardcover: { enabled: !!fd.get('hardcoverOn'), apiToken: fd.get('hardcoverToken') },
+      chaptarr: {
+        enabled: !!fd.get('chaptarrOn'), url: fd.get('chaptarrUrl'), apiKey: fd.get('chaptarrKey'),
+        ebookRoot: fd.get('chaptarrEbookRoot'), audiobookRoot: fd.get('chaptarrAudioRoot'),
+        ebookQualityProfileId: Number(fd.get('chaptarrEbookQuality')) || 0,
+        audiobookQualityProfileId: Number(fd.get('chaptarrAudioQuality')) || 0,
+        ebookMetadataProfileId: Number(fd.get('chaptarrEbookMeta')) || 0,
+        audiobookMetadataProfileId: Number(fd.get('chaptarrAudioMeta')) || 0,
+      },
+      prowlarr: { enabled: !!fd.get('prowlarrOn'), url: fd.get('prowlarrUrl'), apiKey: fd.get('prowlarrKey'), categories: fd.get('prowlarrCats'), audioCategories: fd.get('prowlarrAudioCats') },
+      sab: { enabled: !!fd.get('sabOn'), url: fd.get('sabUrl'), apiKey: fd.get('sabKey'), category: fd.get('sabCat'), pathFrom: fd.get('sabFrom'), pathTo: fd.get('sabTo') },
+      qbit: { enabled: !!fd.get('qbitOn'), url: fd.get('qbitUrl'), username: fd.get('qbitUser'), password: fd.get('qbitPass'), category: fd.get('qbitCat'), pathFrom: fd.get('qbitFrom'), pathTo: fd.get('qbitTo') },
+      nzbget: { enabled: !!fd.get('nzbOn'), url: fd.get('nzbUrl'), username: fd.get('nzbUser'), password: fd.get('nzbPass') },
+      transmission: { enabled: !!fd.get('trOn'), url: fd.get('trUrl'), username: fd.get('trUser'), password: fd.get('trPass') },
+      indexers: fd.get('ixUrl') ? [{ id: s.indexers[0]?.id, name: fd.get('ixName') || 'Indexer', url: fd.get('ixUrl'), apiKey: fd.get('ixKey'), categories: fd.get('ixCat'), audioCategories: fd.get('ixAudioCat'), enabled: true }] : [],
+      notifications: {
+        discord: { enabled: !!fd.get('discordOn'), webhook: fd.get('discordHook') },
+        ntfy: { enabled: !!fd.get('ntfyOn'), topic: fd.get('ntfyTopic') },
+      },
+    };
+    try {
+      await api('/api/settings', { method: 'PUT', body });
+      document.getElementById('settings-msg').innerHTML = '<p class="ok">Saved.</p>';
+    } catch (err) { document.getElementById('settings-msg').innerHTML = `<p class="err">${esc(err.message)}</p>`; }
+  };
+  const testHc = document.getElementById('test-hardcover');
+  if (testHc) testHc.onclick = async () => {
+    const fd = new FormData(document.getElementById('settings-form'));
+    try {
+      const r = await api('/api/settings/test/hardcover', { method: 'POST', body: { apiToken: fd.get('hardcoverToken') } });
+      document.getElementById('hardcover-test').textContent = r.username ? `Signed in as ${r.username}` : 'Connected';
+    } catch (err) { document.getElementById('hardcover-test').textContent = err.message; }
+  };
+  const fillChaptarr = (r) => {
+    const setOpts = (name, html) => { const el = document.querySelector(`[name="${name}"]`); if (el) el.innerHTML = html; };
+    setOpts('chaptarrEbookRoot', rootOptions(r.roots, ch.ebookRoot || r.defaults?.ebookRoot));
+    setOpts('chaptarrAudioRoot', rootOptions(r.roots, ch.audiobookRoot || r.defaults?.audiobookRoot));
+    setOpts('chaptarrEbookQuality', profileOptions(r.qualityProfiles, ch.ebookQualityProfileId || r.defaults?.ebookQualityProfileId, 'ebook'));
+    setOpts('chaptarrAudioQuality', profileOptions(r.qualityProfiles, ch.audiobookQualityProfileId || r.defaults?.audiobookQualityProfileId, 'audiobook'));
+    setOpts('chaptarrEbookMeta', profileOptions(r.metadataProfiles, ch.ebookMetadataProfileId || r.defaults?.ebookMetadataProfileId, 2));
+    setOpts('chaptarrAudioMeta', profileOptions(r.metadataProfiles, ch.audiobookMetadataProfileId || r.defaults?.audiobookMetadataProfileId, 1));
+  };
+  const testCh = document.getElementById('test-chaptarr');
+  if (testCh) testCh.onclick = async () => {
+    const fd = new FormData(document.getElementById('settings-form'));
+    try {
+      const r = await api('/api/settings/test/chaptarr', { method: 'POST', body: { url: fd.get('chaptarrUrl'), apiKey: fd.get('chaptarrKey') } });
+      fillChaptarr(r);
+      document.getElementById('chaptarr-test').textContent = `${r.appName || 'Chaptarr'} ${r.version || ''}`.trim();
+    } catch (err) { document.getElementById('chaptarr-test').textContent = err.message; }
+  };
+  if (ch.url && ch.hasApiKey) {
+    api('/api/settings/test/chaptarr', { method: 'POST', body: { url: ch.url, apiKey: '' } }).then(fillChaptarr).catch(() => {});
+  }
+  const testPr = document.getElementById('test-prowlarr');
+  if (testPr) testPr.onclick = async () => {
+    const fd = new FormData(document.getElementById('settings-form'));
+    try { const r = await api('/api/settings/test/prowlarr', { method: 'POST', body: { url: fd.get('prowlarrUrl'), apiKey: fd.get('prowlarrKey') } }); alert(`Prowlarr ${r.version}`); }
+    catch (err) { alert(err.message); }
+  };
+  const logEl = document.getElementById('log');
+  if (logEl) {
+    const logs = await api('/api/logs').catch(() => ({ entries: [] }));
+    logEl.textContent = (logs.entries || []).map((e) => `${e.at} ${e.level} ${e.text}`).join('\n') || 'No log entries yet.';
+  }
+}
+
+function renderMore() {
+  view.innerHTML = `<h1>More</h1><div class="actions">
+    <a class="btn secondary" href="#/lists">My lists</a>
+    <a class="btn secondary" href="#/authors">Authors</a>
+    <a class="btn secondary" href="#/manual">Manual request</a>
+    ${status.user?.role === 'admin' ? '<a class="btn secondary" href="#/users">Users</a><a class="btn secondary" href="#/settings">Settings</a>' : ''}
+    <button class="btn" id="more-out">Sign out</button>
+  </div>`;
+  document.getElementById('more-out').onclick = doLogout;
+}
+
+async function doLogout() {
+  await api('/api/auth/logout', { method: 'POST', body: {} });
+  status.user = null;
+  await boot();
+}
+
+async function route() {
+  if (status.setupRequired) return renderSetup();
+  if (!status.user) return renderLogin();
+  setChrome(true);
+  markNav();
+  const hash = location.hash.replace(/^#/, '') || '/';
+  try {
+    if (hash === '/' || hash === '') await renderDiscover();
+    else if (hash.startsWith('/search')) await renderSearch(new URLSearchParams(hash.split('?')[1] || '').get('q') || document.getElementById('search-q').value);
+    else if (hash.startsWith('/book/')) {
+      const [id, qs] = hash.slice(6).split('?');
+      const params = new URLSearchParams(qs || '');
+      await renderBook(id, params.get('edition') || '', params.get('media') || 'ebook');
+    }
+    else if (hash.startsWith('/requests')) await renderRequests();
+    else if (hash.startsWith('/lists')) await renderLists();
+    else if (hash.startsWith('/authors')) await renderAuthors(new URLSearchParams(hash.split('?')[1] || '').get('q') || '');
+    else if (hash.startsWith('/author/')) await renderAuthor(hash.slice(8).split('?')[0]);
+    else if (hash.startsWith('/series/')) await renderSeries(hash.slice(8).split('?')[0]);
+    else if (hash.startsWith('/manual')) await renderManual();
+    else if (hash.startsWith('/users') && status.user.role === 'admin') await renderUsers();
+    else if (hash.startsWith('/settings') && status.user.role === 'admin') await renderSettings();
+    else if (hash.startsWith('/more')) renderMore();
+    else await renderDiscover();
+  } catch (err) {
+    if (err.code === 'unauthorized') { status.user = null; return renderLogin(); }
+    view.innerHTML = `<p class="err">${esc(err.message)}</p>`;
+  }
+}
+
+async function boot() {
+  await refreshStatus();
+  await route();
+}
+
+document.getElementById('search-form').onsubmit = (e) => {
+  e.preventDefault();
+  const q = document.getElementById('search-q').value.trim();
+  location.hash = `#/search?q=${encodeURIComponent(q)}`;
+};
+document.getElementById('logout').onclick = doLogout;
+window.addEventListener('hashchange', route);
+boot();

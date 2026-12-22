@@ -1,4 +1,6 @@
-node_modules/
 data/
-.env
+library/
+audiobooks/
+node_modules/
 *.log
+.env

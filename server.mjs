@@ -1,156 +1,131 @@
-// Spokarr – audiobook request manager
-// Audible catalog → Newznab indexers → SABnzbd → Audiobookshelf
+// Leafarr – ebook and audiobook request manager
+// Hardcover / Open Library catalog → Chaptarr, or Newznab / Prowlarr → download clients → library folder
 import http from 'node:http';
 import fss from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { flushLog } from './src/util.mjs';
-import { absEnabled, absLibraries, absStatus, absUsers } from './src/abs.mjs';
-import { browseGenre, categoryIndex, contentLanguage, discoverRow, discoverRows, genreNames, LIST_SORTS, listBy, REGIONS, searchAudible, SORTS } from './src/audible.mjs';
-import { can, endSessionsOf, login, logout, publicUser, sessionUser, setupRequired, ssoLogin } from './src/auth.mjs';
-import { oidcEnabled, oidcFinish, oidcStart, testOidc } from './src/oidc.mjs';
-import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
+import { can, createLocalUser, endSessionsOf, login, logout, publicUser, sessionUser, setupOwner, setupRequired } from './src/auth.mjs';
 import {
-  ACTIVE, approveRequest, bookFor, createManualRequest, createRequest, searchManual, declineRequest, poll, publicRequest, requestWithRelease, statusResolver,
-} from './src/requests.mjs';
-import { EVENTS, testNotify } from './src/notify.mjs';
-import { testQbit } from './src/qbit.mjs';
-import { testTransmission } from './src/transmission.mjs';
-import { testDeluge } from './src/deluge.mjs';
-import { testChaptarr } from './src/chaptarr.mjs';
-import { createInvite, deleteInvite, inviteInfo, publicInvite, redeemInvite } from './src/invites.mjs';
-import { availableUpdate, checkUpdateNow, latestRelease, startUpdateCheck } from './src/update.mjs';
-import { testNzbget } from './src/nzbget.mjs';
+  applyEdition, authorBooks, catalogName, discoverRows, GENRES, getAuthor, getSeries, searchAuthors, searchCatalog,
+  searchSeries, seriesBooks, subjectBooks, validAuthorId, validBookId, validSeriesId,
+} from './src/catalog.mjs';
+import { chaptarrAvailability, chaptarrEnabled, testChaptarr } from './src/chaptarr.mjs';
+import { testHardcover } from './src/hardcover.mjs';
+import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
 import { folderParts, parseFolderTemplate, PREVIEW_BOOKS } from './src/naming.mjs';
-import { follow, followsOf, importGoodreads, listOf, listSettings, personalRows, removeFromList, runWatchJobs, setLists, syncHardcover, unfollow } from './src/watch.mjs';
+import { EVENTS, testNotify } from './src/notify.mjs';
+import { testNzbget } from './src/nzbget.mjs';
+import { testQbit } from './src/qbit.mjs';
+import {
+  ACTIVE, approveRequest, bookFor, createManualRequest, createRequest, declineRequest, poll, pollWatches, publicRequest,
+  publicWatch, requestAuthorBooks, requestSeriesBooks, requestWithRelease, searchManual, statusResolver,
+  unwatchAuthor, watchAuthor,
+} from './src/requests.mjs';
 import { testSab } from './src/sab.mjs';
-import { DEFAULT_PERMISSIONS, LIBRARY_DIR, loadState, save, state } from './src/store.mjs';
-import { appUrl, cached, isHttps, log, logBuffer, logError, logWarn, randomId, trimUrl, trustedProxy, uncache, UserError } from './src/util.mjs';
+import { AUDIOBOOK_DIR, LIBRARY_DIR, loadState, mediaOf, save, state } from './src/store.mjs';
+import { testTransmission } from './src/transmission.mjs';
+import { appUrl, flushLog, log, logBuffer, logError, logWarn, randomId, trimUrl, uncache, UserError } from './src/util.mjs';
 
 const VERSION = JSON.parse(fss.readFileSync(new URL('./package.json', import.meta.url))).version;
-const PORT = Number(process.env.PORT || 5057);
+const PORT = Number(process.env.PORT || 5058);
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
 
-// ---------- Helpers ----------
-/**
- * Build the category index in the background. It costs a few hundred Audible requests, so it only
- * runs when genres are actually configured - a plain installation never asks for the tree. A genre
- * search or the settings picker builds it on demand anyway.
- */
-async function warmGenres(tries = 0) {
-  if (!(state.settings.general.discoverGenres || []).length) return;
-  try {
-    await categoryIndex();
-  } catch (e) {
-    log('genre tree could not be loaded:', e.message);
-    if (tries < 12) setTimeout(() => warmGenres(tries + 1), 10 * 60e3);
-  }
+async function annotate(books, { remote = false } = {}) {
+  const st = await statusResolver();
+  return Promise.all(books.map(async (b) => {
+    const status = st(b) || { ebook: null, audiobook: null };
+    if (remote && chaptarrEnabled()) {
+      const avail = await chaptarrAvailability(b);
+      if (avail.ebook) status.ebook = { state: 'available' };
+      if (avail.audiobook) status.audiobook = { state: 'available' };
+      if (avail.ebook || avail.audiobook) status.state = 'available';
+    }
+    return {
+      ...b,
+      status: status.state || status.ebook || status.audiobook ? status : null,
+      library: { ebook: status?.ebook || null, audiobook: status?.audiobook || null },
+    };
+  }));
 }
 
-async function annotate(books) {
-  const st = await statusResolver();
-  return books.map((b) => ({ ...b, status: st(b) }));
-}
 const mask = (s) => {
   const out = structuredClone(s);
-  for (const sec of [out.abs, out.sab, out.prowlarr, out.chaptarr]) { sec.hasApiKey = !!sec.apiKey; sec.apiKey = ''; }
-  for (const sec of [out.qbit, out.nzbget, out.transmission, out.deluge]) { sec.hasPassword = !!sec.password; sec.password = ''; }
-  out.oidc.hasClientSecret = !!out.oidc.clientSecret; out.oidc.clientSecret = '';
-  const n = out.notifications;
-  n.discord.hasWebhook = !!n.discord.webhook; n.discord.webhook = '';
-  n.ntfy.hasToken = !!n.ntfy.token; n.ntfy.token = '';
+  delete out.kavita;
+  out.hardcover = out.hardcover || { enabled: false, apiToken: '' };
+  out.hardcover.hasApiToken = !!out.hardcover.apiToken; out.hardcover.apiToken = '';
+  out.chaptarr = out.chaptarr || { enabled: false, url: '', apiKey: '' };
+  out.chaptarr.hasApiKey = !!out.chaptarr.apiKey; out.chaptarr.apiKey = '';
+  out.sab.hasApiKey = !!out.sab.apiKey; out.sab.apiKey = '';
+  out.prowlarr.hasApiKey = !!out.prowlarr.apiKey; out.prowlarr.apiKey = '';
+  for (const sec of [out.qbit, out.nzbget, out.transmission]) { sec.hasPassword = !!sec.password; sec.password = ''; }
+  out.notifications.discord.hasWebhook = !!out.notifications.discord.webhook; out.notifications.discord.webhook = '';
+  out.notifications.ntfy.hasToken = !!out.notifications.ntfy.token; out.notifications.ntfy.token = '';
   out.indexers = (out.indexers || []).map((i) => ({ ...i, hasApiKey: !!i.apiKey, apiKey: '' }));
   out.libraryDir = LIBRARY_DIR;
+  out.audiobookDir = AUDIOBOOK_DIR;
   return out;
 };
-// Empty API key fields in the settings form mean "keep the stored key"
 const keepKey = (incoming, stored) => (incoming === undefined || incoming === '' ? stored : incoming || '');
 const bool = (v) => v === true;
+const str = (v, old) => (v !== undefined ? String(v).trim() : old);
 
 function applySettings(body) {
   const s = state.settings;
-  // checked before anything is changed: a wrong template must not leave the other sections half saved
   const lib = body.library;
   const template = lib?.folderTemplate !== undefined ? String(lib.folderTemplate).trim() : undefined;
   if (template !== undefined) parseFolderTemplate(template);
   if (body.general) {
     const g = body.general;
-    if (g.region !== undefined) {
-      if (!REGIONS[g.region]) throw new UserError('invalid_region');
-      s.general.region = g.region;
-    }
-    if (g.contentLanguage !== undefined) s.general.contentLanguage = String(g.contentLanguage || '').toLowerCase();
-    if (Array.isArray(g.discoverRows)) {
-      s.general.discoverRows = g.discoverRows
-        .map((r) => ({ title: String(r.title || '').trim(), keywords: String(r.keywords || '').trim(), narrator: String(r.narrator || '').trim() }))
-        .filter((r) => r.title).slice(0, 12);
-    }
+    if (g.contentLanguage !== undefined) s.general.contentLanguage = String(g.contentLanguage || 'english').toLowerCase();
     if (g.discoverGenres !== undefined) {
       const list = Array.isArray(g.discoverGenres) ? g.discoverGenres : String(g.discoverGenres || '').split(/[;,]/);
       s.general.discoverGenres = list.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 12);
     }
-    if (g.hiddenGenres !== undefined) {
-      const list = Array.isArray(g.hiddenGenres) ? g.hiddenGenres : String(g.hiddenGenres || '').split(/[;,]/);
-      s.general.hiddenGenres = list.map((x) => String(x || '').trim().slice(0, 200)).filter(Boolean).slice(0, 30);
-    }
-    if (g.genreSort !== undefined) s.general.genreSort = SORTS[g.genreSort] ? g.genreSort : 'popular';
-    if (g.rowItems !== undefined) s.general.rowItems = Math.min(50, Math.max(10, Number(g.rowItems) || 20));
+    if (g.rowItems !== undefined) s.general.rowItems = Math.min(40, Math.max(8, Number(g.rowItems) || 18));
     if (g.defaultPermissions) {
       s.general.defaultPermissions = {
         request: bool(g.defaultPermissions.request), autoApprove: bool(g.defaultPermissions.autoApprove),
         manageRequests: bool(g.defaultPermissions.manageRequests),
       };
     }
-    if (g.tagRequester !== undefined) s.general.tagRequester = bool(g.tagRequester);
     if (g.appUrl !== undefined) s.general.appUrl = appUrl(g.appUrl);
-    if (g.notifyLanguage !== undefined) s.general.notifyLanguage = g.notifyLanguage === 'de' ? 'de' : 'en';
-    if (g.updateCheck !== undefined) s.general.updateCheck = bool(g.updateCheck);
     if (g.requireAuthor !== undefined) s.general.requireAuthor = bool(g.requireAuthor);
     if (g.retryHours !== undefined) s.general.retryHours = Math.min(720, Math.max(0, Math.round(Number(g.retryHours)) || 0));
     if (g.stallHours !== undefined) s.general.stallHours = Math.min(168, Math.max(1, Number(g.stallHours) || 6));
+    if (Array.isArray(g.preferredFormats)) s.general.preferredFormats = g.preferredFormats.map((x) => String(x).toLowerCase()).filter(Boolean);
+    if (Array.isArray(g.preferredAudioFormats)) s.general.preferredAudioFormats = g.preferredAudioFormats.map((x) => String(x).toLowerCase()).filter(Boolean);
   }
-  if (body.oidc) {
-    const o = body.oidc;
-    const next = {
-      ...s.oidc,
-      enabled: o.enabled !== undefined ? bool(o.enabled) : s.oidc.enabled,
-      issuer: o.issuer !== undefined ? trimUrl(o.issuer) : s.oidc.issuer,
-      clientId: o.clientId !== undefined ? String(o.clientId).trim() : s.oidc.clientId,
-      clientSecret: keepKey(o.clientSecret, s.oidc.clientSecret),
-      label: o.label !== undefined ? String(o.label).trim().slice(0, 40) || 'SSO' : s.oidc.label,
-      usernameClaim: o.usernameClaim !== undefined ? String(o.usernameClaim).trim() || 'preferred_username' : s.oidc.usernameClaim,
-      hidePassword: o.hidePassword !== undefined ? bool(o.hidePassword) : s.oidc.hidePassword,
-      autoLaunch: o.autoLaunch !== undefined ? bool(o.autoLaunch) : !!s.oidc.autoLaunch,
+  if (lib) s.library = { ...s.library, folderTemplate: template !== undefined ? template : s.library.folderTemplate };
+  if (body.hardcover) {
+    const h = body.hardcover;
+    s.hardcover = {
+      enabled: h.enabled !== undefined ? bool(h.enabled) : s.hardcover?.enabled,
+      apiToken: keepKey(h.apiToken, s.hardcover?.apiToken || ''),
     };
-    if (next.enabled && (!next.issuer || !next.clientId)) throw new UserError('oidc_incomplete');
-    s.oidc = next;
+    if (s.hardcover.apiToken && h.enabled === undefined) s.hardcover.enabled = true;
   }
-  if (lib) {
-    s.library = {
-      ...s.library,
-      folderTemplate: template !== undefined ? template : s.library.folderTemplate,
-      keepNfo: lib.keepNfo !== undefined ? bool(lib.keepNfo) : s.library.keepNfo,
+  if (body.chaptarr) {
+    const c = body.chaptarr;
+    s.chaptarr = {
+      enabled: c.enabled !== undefined ? bool(c.enabled) : s.chaptarr?.enabled,
+      url: c.url !== undefined ? trimUrl(c.url) : s.chaptarr?.url,
+      apiKey: keepKey(c.apiKey, s.chaptarr?.apiKey || ''),
+      ebookRoot: str(c.ebookRoot, s.chaptarr?.ebookRoot || ''),
+      audiobookRoot: str(c.audiobookRoot, s.chaptarr?.audiobookRoot || ''),
+      ebookQualityProfileId: c.ebookQualityProfileId !== undefined ? Number(c.ebookQualityProfileId) || 0 : (s.chaptarr?.ebookQualityProfileId || 0),
+      audiobookQualityProfileId: c.audiobookQualityProfileId !== undefined ? Number(c.audiobookQualityProfileId) || 0 : (s.chaptarr?.audiobookQualityProfileId || 0),
+      ebookMetadataProfileId: c.ebookMetadataProfileId !== undefined ? Number(c.ebookMetadataProfileId) || 0 : (s.chaptarr?.ebookMetadataProfileId || 0),
+      audiobookMetadataProfileId: c.audiobookMetadataProfileId !== undefined ? Number(c.audiobookMetadataProfileId) || 0 : (s.chaptarr?.audiobookMetadataProfileId || 0),
     };
+    if (s.chaptarr.apiKey && c.enabled === undefined) s.chaptarr.enabled = true;
   }
-  if (body.abs) {
-    const a = body.abs;
-    s.abs = {
-      ...s.abs,
-      url: a.url !== undefined ? trimUrl(a.url) : s.abs.url,
-      publicUrl: a.publicUrl !== undefined ? trimUrl(a.publicUrl) : s.abs.publicUrl,
-      apiKey: keepKey(a.apiKey, s.abs.apiKey),
-      libraryId: a.libraryId !== undefined ? String(a.libraryId) : s.abs.libraryId,
-      libraryMount: a.libraryMount !== undefined ? String(a.libraryMount).trim() : s.abs.libraryMount,
-    };
-  }
-  const str = (v, old) => (v !== undefined ? String(v).trim() : old);
   if (body.sab) {
     const b = body.sab;
     s.sab = {
       enabled: b.enabled !== undefined ? bool(b.enabled) : s.sab.enabled,
       url: b.url !== undefined ? trimUrl(b.url) : s.sab.url,
       apiKey: keepKey(b.apiKey, s.sab.apiKey),
-      category: b.category !== undefined ? String(b.category).trim() || 'spokarr' : s.sab.category,
+      category: b.category !== undefined ? String(b.category).trim() || 'leafarr' : s.sab.category,
       pathFrom: str(b.pathFrom, s.sab.pathFrom), pathTo: str(b.pathTo, s.sab.pathTo),
     };
   }
@@ -188,38 +163,14 @@ function applySettings(body) {
       pathFrom: str(b.pathFrom, s.transmission.pathFrom), pathTo: str(b.pathTo, s.transmission.pathTo),
     };
   }
-  if (body.chaptarr) {
-    const b = body.chaptarr;
-    const id = (v, old) => (v === undefined ? old : Number(v) || null);
-    s.chaptarr = {
-      enabled: b.enabled !== undefined ? bool(b.enabled) : s.chaptarr.enabled,
-      url: b.url !== undefined ? trimUrl(b.url) : s.chaptarr.url,
-      apiKey: keepKey(b.apiKey, s.chaptarr.apiKey),
-      rootFolder: str(b.rootFolder, s.chaptarr.rootFolder),
-      qualityProfileId: id(b.qualityProfileId, s.chaptarr.qualityProfileId),
-      metadataProfileId: id(b.metadataProfileId, s.chaptarr.metadataProfileId),
-      pathFrom: str(b.pathFrom, s.chaptarr.pathFrom), pathTo: str(b.pathTo, s.chaptarr.pathTo),
-    };
-  }
-  if (body.deluge) {
-    const b = body.deluge;
-    s.deluge = {
-      enabled: b.enabled !== undefined ? bool(b.enabled) : s.deluge.enabled,
-      url: b.url !== undefined ? trimUrl(b.url) : s.deluge.url,
-      password: keepKey(b.password, s.deluge.password),
-      // Deluge's Label plugin only takes lower-case labels
-      label: str(b.label, s.deluge.label).toLowerCase(),
-      downloadDir: str(b.downloadDir, s.deluge.downloadDir),
-      pathFrom: str(b.pathFrom, s.deluge.pathFrom), pathTo: str(b.pathTo, s.deluge.pathTo),
-    };
-  }
   if (body.prowlarr) {
     const b = body.prowlarr;
     s.prowlarr = {
       enabled: b.enabled !== undefined ? bool(b.enabled) : s.prowlarr.enabled,
       url: b.url !== undefined ? trimUrl(b.url) : s.prowlarr.url,
       apiKey: keepKey(b.apiKey, s.prowlarr.apiKey),
-      categories: b.categories !== undefined ? String(b.categories).replace(/[^0-9,]/g, '') || '3030' : s.prowlarr.categories,
+      categories: b.categories !== undefined ? String(b.categories).replace(/[^0-9,]/g, '') || '7020' : s.prowlarr.categories,
+      audioCategories: b.audioCategories !== undefined ? String(b.audioCategories).replace(/[^0-9,]/g, '') || '3030,3000' : (s.prowlarr.audioCategories || '3030,3000'),
     };
   }
   if (Array.isArray(body.indexers)) {
@@ -229,7 +180,8 @@ function applySettings(body) {
       name: String(i.name || 'Indexer').trim().slice(0, 60),
       url: trimUrl(i.url),
       apiKey: keepKey(i.apiKey, old.get(i.id)?.apiKey || ''),
-      categories: String(i.categories || '3030').replace(/[^0-9,]/g, ''),
+      categories: String(i.categories || '7020').replace(/[^0-9,]/g, ''),
+      audioCategories: String(i.audioCategories || old.get(i.id)?.audioCategories || '3030,3000').replace(/[^0-9,]/g, ''),
       enabled: i.enabled !== false,
     }));
   }
@@ -255,20 +207,19 @@ function applySettings(body) {
       };
     }
   }
+  delete s.kavita;
   uncache('discover:');
-  uncache('abs:');
 }
 
-// ---------- HTTP plumbing ----------
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.ico': 'image/x-icon', '.json': 'application/json', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.json': 'application/json',
+};
 function send(res, code, body) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
 }
-// The body is collected as bytes and decoded once: decoding each chunk on its own broke a character
-// (ä, é, 日) that was split between two chunks. The limit is in bytes, per route (#47).
-const MAX_BODY = 200e3;
-async function readBody(req, max = MAX_BODY) {
+async function readBody(req, max = 200e3) {
   const parts = [];
   let size = 0;
   for await (const c of req) {
@@ -286,161 +237,135 @@ const USER = { auth: true };
 const MANAGER = { auth: true, perm: 'manageRequests' };
 const ADMIN = { auth: true, admin: true };
 
-// ---------- Public ----------
 route('GET', '/api/health', PUBLIC_ROUTE, () => ({ ok: true, version: VERSION }));
 route('GET', '/api/status', PUBLIC_ROUTE, ({ user }) => ({
   version: VERSION,
   setupRequired: setupRequired(),
-  absConfigured: !!state.settings.abs.url,
-  absUrl: state.settings.abs.publicUrl || state.settings.abs.url,
-  audibleWeb: 'https://' + (REGIONS[state.settings.general.region] || REGIONS.us).host.replace(/^api\./, 'www.'),
+  catalog: catalogName(),
   user: publicUser(user),
-  // Only admins can update the container, so only they see the hint
-  update: user?.role === 'admin' ? availableUpdate() : null,
-  // Single sign-on button on the login page – only once Spokarr is set up
-  sso: oidcEnabled() && !setupRequired() ? { label: state.settings.oidc.label || 'SSO', hidePassword: !!state.settings.oidc.hidePassword, autoLaunch: !!state.settings.oidc.autoLaunch } : null,
 }));
-route('POST', '/api/setup/abs', PUBLIC_ROUTE, async ({ body }) => {
-  if (!setupRequired()) throw new UserError('forbidden', {}, 403);
-  const info = await absStatus(body.url);
-  if (!info.initialized) throw new UserError('abs_not_initialized');
-  state.settings.abs.url = trimUrl(body.url);
-  if (!state.settings.abs.publicUrl) state.settings.abs.publicUrl = state.settings.abs.url;
-  await save.settings();
-  return { ok: true, version: info.version };
+route('POST', '/api/setup', PUBLIC_ROUTE, async ({ req, res, body }) => {
+  const user = await setupOwner(body);
+  await login(req, res, { username: body.username, password: body.password });
+  return { user: publicUser(user) };
 });
 route('POST', '/api/auth/login', PUBLIC_ROUTE, async ({ req, res, body }) => ({ user: publicUser(await login(req, res, body)) }));
-// Where the provider sends the browser back to. Fixed by the Spokarr address when it is set, so it
-// matches what was registered at the provider; otherwise taken from the request.
-function ssoCallbackUrl(req) {
-  const app = state.settings.general.appUrl;
-  if (app) return `${trimUrl(app)}/api/auth/oidc/callback`;
-  const fwdHost = trustedProxy(req) ? String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() : '';
-  return `${isHttps(req) ? 'https' : 'http'}://${fwdHost || req.headers.host}/api/auth/oidc/callback`;
-}
-const redirect = (res, to) => { res.writeHead(302, { Location: to, 'Cache-Control': 'no-store' }); res.end(); };
-const ssoError = (res, e) => {
-  if (!(e instanceof UserError)) log('SSO sign-in failed:', e.message);
-  else if (e.params?.message) log('SSO sign-in failed:', e.code, e.params.message);
-  redirect(res, `/?sso_error=${encodeURIComponent(e instanceof UserError ? e.code : 'oidc_error')}#/`);
-};
-route('GET', '/api/auth/oidc/start', PUBLIC_ROUTE, async ({ req, res }) => {
-  try {
-    if (setupRequired()) throw new UserError('oidc_setup_first');
-    redirect(res, await oidcStart(ssoCallbackUrl(req)));
-  } catch (e) { ssoError(res, e); }
-});
-route('GET', '/api/auth/oidc/callback', PUBLIC_ROUTE, async ({ req, res, url }) => {
-  try {
-    await ssoLogin(req, res, await oidcFinish(url.searchParams));
-    redirect(res, '/#/');
-  } catch (e) { ssoError(res, e); }
+route('POST', '/api/auth/register', PUBLIC_ROUTE, async ({ req, res, body }) => {
+  if (setupRequired()) throw new UserError('setup_required', {}, 403);
+  const user = await createLocalUser({ username: body.username, password: body.password, role: 'user' });
+  await login(req, res, { username: body.username, password: body.password });
+  return { user: publicUser(user) };
 });
 route('POST', '/api/auth/logout', PUBLIC_ROUTE, async ({ req, res }) => { await logout(req, res); return { ok: true }; });
 
-// ---------- Log (admins) ----------
-const logMatch = (url) => {
+route('GET', '/api/logs', ADMIN, ({ url }) => {
   const level = url.searchParams.get('level') || '';
   const q = (url.searchParams.get('q') || '').toLowerCase();
-  return logBuffer.filter((e) => (level === 'problems' ? e.level !== 'info' : true) && (!q || e.text.toLowerCase().includes(q)));
-};
-route('GET', '/api/logs', ADMIN, ({ url }) => {
-  const all = logMatch(url);
+  const all = logBuffer.filter((e) => (level === 'problems' ? e.level !== 'info' : true) && (!q || e.text.toLowerCase().includes(q)));
   const limit = Math.min(1000, Math.max(50, Number(url.searchParams.get('limit')) || 300));
-  return { total: logBuffer.length, matching: all.length, problems: logBuffer.filter((e) => e.level !== 'info').length, entries: all.slice(-limit).reverse() };
-});
-route('GET', '/api/logs/download', ADMIN, ({ res, url }) => {
-  const txt = logMatch(url).map((e) => `${e.at} ${e.level.toUpperCase().padEnd(5)} ${e.text}`).join('\n') + '\n';
-  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': `attachment; filename="spokarr-${VERSION}-log.txt"`, 'Cache-Control': 'no-store' });
-  res.end(`Spokarr ${VERSION} – ${new Date().toISOString()}\n\n` + txt);
+  return { total: logBuffer.length, matching: all.length, entries: all.slice(-limit).reverse() };
 });
 
-// ---------- Following and reading lists (per person) ----------
-route('GET', '/api/me/follows', USER, ({ user }) => followsOf(user));
-route('POST', '/api/me/follows', USER, ({ user, body }) => follow(user, body));
-route('DELETE', /^\/api\/me\/follows\/([a-z0-9]+)$/, USER, async ({ m, user }) => { await unfollow(user, m[1]); return { ok: true }; });
-route('GET', '/api/me/rows', USER, async ({ user }) => {
-  const rows = await Promise.all(personalRows(user).map(async (r) => ({ ...r, items: await annotate(r.items) })));
-  // the reading list row shows what is still to get
-  return rows.map((r) => (r.id === 'readinglist' ? { ...r, items: r.items.filter((b) => b.status?.state !== 'available') } : r));
-});
-route('GET', '/api/me/lists', USER, async ({ user }) => {
-  const entries = listOf(user).sort((a, b) => Date.parse(b.addedAt) - Date.parse(a.addedAt));
-  const matched = await annotate(entries.filter((x) => x.book).map((x) => ({ ...x.book, listId: x.id, source: x.source })));
-  const open = entries.filter((x) => !x.book).map(({ id, source, title, author, checkedAt }) => ({ id, source, title, author, checkedAt }));
-  return { settings: listSettings(user), matched, open };
-});
-route('PUT', '/api/me/lists', USER, ({ user, body }) => setLists(user, body));
-route('POST', '/api/me/lists/hardcover/sync', USER, ({ user }) => syncHardcover(user));
-// up to 3000 rows (importGoodreads): about 1.5 MB for a big export, more than the usual limit
-route('POST', '/api/me/lists/goodreads', { ...USER, maxBody: 4e6 }, ({ user, body }) => importGoodreads(user, body.rows));
-route('DELETE', /^\/api\/me\/lists\/([a-z0-9]+)$/, USER, async ({ m, user }) => { await removeFromList(user, m[1]); return { ok: true }; });
-
-// ---------- Catalog ----------
-route('GET', '/api/genres', USER, () => genreNames());
+route('GET', '/api/genres', USER, () => GENRES);
 route('GET', '/api/config', USER, () => ({
-  region: state.settings.general.region, absUrl: state.settings.abs.publicUrl || state.settings.abs.url, absEnabled: absEnabled(),
-  appUrl: state.settings.general.appUrl || '',
-  genres: state.settings.general.discoverGenres || [], genreSort: state.settings.general.genreSort || 'popular',
+  genres: state.settings.general.discoverGenres || [],
+  language: state.settings.general.contentLanguage,
+  catalog: catalogName(),
+  chaptarr: chaptarrEnabled(),
 }));
-route('GET', '/api/discover', USER, async ({ url }) => {
-  const rows = await discoverRows((url.searchParams.get('sort') || '').trim());
+route('GET', '/api/discover', USER, async () => {
+  const rows = await discoverRows(state.settings.general.discoverGenres, state.settings.general.rowItems || 18);
   return Promise.all(rows.map(async (r) => ({ ...r, items: await annotate(r.items) })));
 });
-route('GET', '/api/list', USER, async ({ url }) => {
-  const kind = (url.searchParams.get('kind') || '').trim();
-  const name = (url.searchParams.get('name') || '').trim();
-  const sort = (url.searchParams.get('sort') || 'popular').trim();
-  const limit = Math.min(150, Math.max(20, Number(url.searchParams.get('limit')) || 100));
-  return { kind, name, sort, items: await annotate(await listBy(kind, name, { limit, sort })) };
-});
-route('GET', /^\/api\/row\/([a-z0-9]+)$/, USER, async ({ m, url }) => {
-  const sort = (url.searchParams.get('sort') || '').trim();
-  const limit = Math.min(150, Math.max(20, Number(url.searchParams.get('limit')) || 100));
-  const row = await discoverRow(m[1], { sort, limit });
-  return { ...row, items: await annotate(row.items) };
+route('GET', '/api/lists', USER, async () => {
+  const rows = await discoverRows([], state.settings.general.rowItems || 18);
+  return Promise.all(rows.filter((r) => r.id === 'want-to-read' || r.id === 'currently-reading').map(async (r) => ({ ...r, items: await annotate(r.items) })));
 });
 route('GET', '/api/search', USER, async ({ url }) => {
   const q = (url.searchParams.get('q') || '').trim();
   const genre = (url.searchParams.get('genre') || '').trim();
-  const sort = (url.searchParams.get('sort') || 'popular').trim();
-  const limit = Math.min(250, Math.max(20, Number(url.searchParams.get('limit')) || 100));
   if (!q && !genre) return [];
-  const items = await cached(`search:${state.settings.general.region}:${q.toLowerCase()}:${genre.toLowerCase()}:${sort}:${limit}`, 10 * 60e3,
-    () => (genre ? browseGenre(genre, { q, sort, limit })
-      : searchAudible({ keywords: q, products_sort_by: LIST_SORTS[sort] || LIST_SORTS.relevance, num_results: 50 })));
+  const items = genre && !q ? await subjectBooks(genre, { limit: 40 }) : await searchCatalog(q, { limit: 40 });
   return annotate(items);
 });
-route('GET', /^\/api\/book\/([A-Z0-9]{10})$/, USER, async ({ m, user }) => {
-  const [book] = await annotate([await bookFor(m[1])]);
-  const r = state.requests.find((x) => x.asin === m[1]);
-  const visible = r && (can(user, 'manageRequests') || r.requestedBy === user.id);
-  return { ...book, request: visible ? publicRequest(r) : (r ? { status: r.status } : null) };
+route('GET', '/api/authors', USER, async ({ url }) => {
+  const q = (url.searchParams.get('q') || '').trim();
+  if (!q) return [];
+  return searchAuthors(q, { limit: 16 });
 });
-// A search term of one's own ("q"): for books whose Audible title the release names don't use
-const searchTerm = (q) => String(q || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-route('GET', /^\/api\/book\/([A-Z0-9]{10})\/releases$/, MANAGER, async ({ m, url }) => {
-  const rel = await findReleases(await bookFor(m[1]), searchTerm(url.searchParams.get('q')));
+route('GET', /^\/api\/author\/(OL\d+A|HC\d+)$/, USER, async ({ m, user }) => {
+  const author = await getAuthor(m[1]);
+  const books = await annotate(await authorBooks(m[1], { limit: 200 }));
+  const watch = state.watches.find((w) => w.authorId === m[1] && (w.requestedBy === user.id || user.role === 'admin'));
+  return { ...author, books, watch: watch ? publicWatch(watch) : null };
+});
+route('GET', '/api/series', USER, async ({ url }) => {
+  const q = (url.searchParams.get('q') || '').trim();
+  if (!q) return [];
+  return searchSeries(q, { limit: 16 });
+});
+route('GET', /^\/api\/series\/(HC\d+)$/, USER, async ({ m }) => {
+  const series = await getSeries(m[1]);
+  return { ...series, books: await annotate(await seriesBooks(m[1], { limit: 80 })) };
+});
+route('GET', '/api/watches', USER, ({ user }) => {
+  const all = user.role === 'admin';
+  return state.watches.filter((w) => all || w.requestedBy === user.id).map(publicWatch);
+});
+route('POST', '/api/watches', USER, async ({ user, body }) => {
+  if (!validAuthorId(body.authorId)) throw new UserError('invalid_author');
+  return watchAuthor(user, await getAuthor(body.authorId), body.mediaType);
+});
+route('DELETE', /^\/api\/watches\/([a-z0-9]+)$/, USER, async ({ m, user }) => unwatchAuthor(user, m[1]));
+route('GET', /^\/api\/book\/(OL\d+W|HC\d+)$/, USER, async ({ m, user, url }) => {
+  const media = mediaOf(url.searchParams.get('media'));
+  const book = applyEdition(await bookFor(m[1]), url.searchParams.get('edition') || '');
+  const requested = state.requests.filter((x) => x.bookId === m[1]);
+  const current = requested.find((x) => mediaOf(x.mediaType || x.book?.mediaType) === media);
+  const shown = !url.searchParams.get('edition') && current?.book ? { ...book, ...current.book, editions: book.editions } : book;
+  const [annotated] = await annotate([shown], { remote: true });
+  const pack = (r) => {
+    if (!r) return null;
+    const visible = can(user, 'manageRequests') || r.requestedBy === user.id;
+    return visible ? publicRequest(r) : { status: r.status, mediaType: mediaOf(r.mediaType || r.book?.mediaType) };
+  };
+  const requests = {
+    ebook: pack(requested.find((x) => mediaOf(x.mediaType || x.book?.mediaType) === 'ebook')),
+    audiobook: pack(requested.find((x) => mediaOf(x.mediaType || x.book?.mediaType) === 'audiobook')),
+  };
+  return { ...annotated, mediaType: media, request: requests[media], requests };
+});
+route('GET', /^\/api\/book\/(OL\d+W|HC\d+)\/releases$/, MANAGER, async ({ m, url }) => {
+  const book = { ...(await bookFor(m[1])), mediaType: mediaOf(url.searchParams.get('media')) };
+  const rel = await findReleases(book, String(url.searchParams.get('q') || '').trim());
   return rel.map(({ link, ...r }) => r);
 });
-route('POST', /^\/api\/book\/([A-Z0-9]{10})\/download$/, MANAGER, async ({ m, user, body }) => {
+route('POST', /^\/api\/book\/(OL\d+W|HC\d+)\/download$/, MANAGER, async ({ m, user, body }) => {
   if (!body.guid) throw new UserError('invalid_request');
-  return publicRequest(await requestWithRelease(user, m[1], body.guid, searchTerm(body.q)));
+  return publicRequest(await requestWithRelease(user, m[1], body.guid, body.q, body.mediaType));
 });
 
-// ---------- Requests ----------
 route('GET', '/api/requests', USER, ({ user, url }) => {
   const all = can(user, 'manageRequests') && url.searchParams.get('scope') !== 'mine';
-  return state.requests.filter((r) => all || r.requestedBy === user.id).map(publicRequest);
+  return state.requests.filter((r) => all || r.requestedBy === user.id).map(publicRequest).reverse();
 });
 route('POST', '/api/requests', USER, async ({ user, body }) => {
-  if (!/^[A-Z0-9]{10}$/.test(body.asin || '')) throw new UserError('invalid_asin');
-  return publicRequest(await createRequest(user, body.asin));
+  if (!validBookId(body.bookId)) throw new UserError('invalid_book');
+  return publicRequest(await createRequest(user, body.bookId, body.editionId, body.mediaType));
+});
+route('POST', '/api/requests/author', USER, async ({ user, body }) => {
+  if (!validAuthorId(body.authorId)) throw new UserError('invalid_author');
+  return requestAuthorBooks(user, body.authorId, body.mediaType);
+});
+route('POST', '/api/requests/series', USER, async ({ user, body }) => {
+  if (!validSeriesId(body.seriesId)) throw new UserError('invalid_series');
+  return requestSeriesBooks(user, body.seriesId, body.mediaType);
 });
 route('POST', '/api/requests/manual/search', USER, ({ user, body }) => searchManual(user, body));
 route('POST', '/api/requests/manual', USER, async ({ user, body }) => publicRequest(await createManualRequest(user, body)));
 route('POST', /^\/api\/requests\/([a-z0-9]+)\/approve$/, MANAGER, async ({ m, user, body }) => publicRequest(await approveRequest(user, m[1], body.guid)));
 route('POST', /^\/api\/requests\/([a-z0-9]+)\/decline$/, MANAGER, async ({ m, user }) => publicRequest(await declineRequest(user, m[1])));
+route('POST', /^\/api\/requests\/([a-z0-9]+)\/retry$/, MANAGER, async ({ m, user }) => publicRequest(await approveRequest(user, m[1])));
 route('DELETE', /^\/api\/requests\/([a-z0-9]+)$/, USER, async ({ m, user }) => {
   const r = state.requests.find((x) => x.id === m[1]);
   if (!r) throw new UserError('not_found', {}, 404);
@@ -451,8 +376,8 @@ route('DELETE', /^\/api\/requests\/([a-z0-9]+)$/, USER, async ({ m, user }) => {
   return { ok: true };
 });
 
-// ---------- Users ----------
 route('GET', '/api/users', ADMIN, () => state.users.map((u) => publicUser(u, true)));
+route('POST', '/api/users', ADMIN, async ({ body }) => publicUser(await createLocalUser(body), true));
 route('PUT', /^\/api\/users\/([a-z0-9]+)$/, ADMIN, async ({ m, user, body }) => {
   const u = state.users.find((x) => x.id === m[1]);
   if (!u) throw new UserError('not_found', {}, 404);
@@ -473,106 +398,51 @@ route('DELETE', /^\/api\/users\/([a-z0-9]+)$/, ADMIN, async ({ m, user }) => {
   await save.users();
   return { ok: true };
 });
-route('POST', '/api/users/import', ADMIN, async () => {
-  if (!absEnabled()) throw new UserError('abs_not_configured');
-  let added = 0;
-  for (const a of await absUsers()) {
-    // Known accounts take over a new name from Audiobookshelf: their session can last for months
-    // without a sign-in, and a new ABS account with the old name would show up twice (#197)
-    const known = state.users.find((u) => u.absUserId === a.id);
-    if (known) Object.assign(known, { username: a.username, absType: a.type });
-    if (!a.isActive || known) continue;
-    const admin = a.type === 'root' || a.type === 'admin';
-    state.users.push({
-      id: randomId(5), absUserId: a.id, username: a.username, absType: a.type, role: admin ? 'admin' : 'user',
-      permissions: { ...DEFAULT_PERMISSIONS, ...state.settings.general.defaultPermissions }, createdAt: new Date().toISOString(),
-    });
-    added++;
-  }
-  await save.users();
-  return { added };
-});
 
-// ---------- Invites ----------
-route('GET', '/api/invites', ADMIN, () => state.invites.map(publicInvite).reverse());
-route('POST', '/api/invites', ADMIN, ({ user, body }) => {
-  if (!absEnabled()) throw new UserError('abs_not_configured');
-  return createInvite(user, body);
-});
-route('DELETE', /^\/api\/invites\/([a-z0-9]+)$/, ADMIN, async ({ m }) => { await deleteInvite(m[1]); return { ok: true }; });
-route('GET', /^\/api\/invite\/([a-f0-9]+)$/, PUBLIC_ROUTE, ({ m }) => inviteInfo(m[1]));
-route('POST', /^\/api\/invite\/([a-f0-9]+)$/, PUBLIC_ROUTE, async ({ req, res, m, body }) => ({ user: publicUser(await redeemInvite(req, res, m[1], body)) }));
-
-// ---------- Settings ----------
-route('GET', '/api/settings', ADMIN, () => ({ ...mask(state.settings), regions: Object.keys(REGIONS), effectiveLanguage: contentLanguage(), events: EVENTS, latest: latestRelease() }));
+route('GET', '/api/settings', ADMIN, () => ({ ...mask(state.settings), genres: GENRES, events: EVENTS }));
 route('PUT', '/api/settings', ADMIN, async ({ body }) => {
-  const updateWasOn = state.settings.general.updateCheck !== false;
   applySettings(body);
   await save.settings();
-  // Genres just switched on? Fetch the tree in the background instead of on the first page view.
-  if ((state.settings.general.discoverGenres || []).length) setTimeout(() => warmGenres(), 500);
-  // Waited for only right after the check was switched on, so the page can show the result. Otherwise
-  // it runs in the background: without access to GitHub, every save waited 15 s for it (#100)
-  if (state.settings.general.updateCheck !== false && !latestRelease()) {
-    if (updateWasOn) checkUpdateNow();
-    else await checkUpdateNow();
-  }
-  return { ...mask(state.settings), regions: Object.keys(REGIONS), effectiveLanguage: contentLanguage(), events: EVENTS, latest: latestRelease() };
+  return { ...mask(state.settings), genres: GENRES, events: EVENTS };
 });
-// Settings → Audiobookshelf: where the example books would go with the template typed so far
-// (asked on every pause in typing, so a mistake is an answer, not an error that would go to the log)
 route('POST', '/api/settings/folder-preview', ADMIN, ({ body }) => {
   let parsed;
   try { parsed = parseFolderTemplate(body?.folderTemplate); } catch (e) {
     if (!(e instanceof UserError)) throw e;
-    return { examples: [], error: e.code, params: e.params };
+    return { examples: [], error: e.code };
   }
-  return { examples: PREVIEW_BOOKS.map((b) => path.posix.join(LIBRARY_DIR, ...folderParts(parsed, b))) };
+  return {
+    examples: PREVIEW_BOOKS.flatMap((b) => [
+      path.posix.join(LIBRARY_DIR.replace(/\\/g, '/'), ...folderParts(parsed, b)),
+      path.posix.join(AUDIOBOOK_DIR.replace(/\\/g, '/'), ...folderParts(parsed, b)),
+    ]),
+  };
 });
-route('POST', '/api/settings/test/abs', ADMIN, async ({ body }) => {
-  const url = trimUrl(body.url ?? state.settings.abs.url);
-  const info = await absStatus(url);
-  const libraries = await absLibraries(url, keepKey(body.apiKey, state.settings.abs.apiKey));
-  return { version: info.version, libraries };
-});
-route('POST', '/api/settings/test/sab', ADMIN, async ({ body }) => testSab({
-  url: trimUrl(body.url ?? state.settings.sab.url),
-  apiKey: keepKey(body.apiKey, state.settings.sab.apiKey),
-  category: body.category ?? state.settings.sab.category,
-}));
-route('POST', '/api/settings/test/nzbget', ADMIN, async ({ body }) => testNzbget({
-  url: trimUrl(body.url ?? state.settings.nzbget.url),
-  username: body.username ?? state.settings.nzbget.username,
-  password: keepKey(body.password, state.settings.nzbget.password),
-  category: body.category ?? state.settings.nzbget.category,
-}));
-route('POST', '/api/settings/test/qbit', ADMIN, async ({ body }) => testQbit({
-  url: trimUrl(body.url ?? state.settings.qbit.url),
-  username: body.username ?? state.settings.qbit.username,
-  password: keepKey(body.password, state.settings.qbit.password),
-  category: body.category ?? state.settings.qbit.category,
-}));
-route('POST', '/api/settings/test/transmission', ADMIN, async ({ body }) => testTransmission({
-  url: trimUrl(body.url ?? state.settings.transmission.url),
-  username: body.username ?? state.settings.transmission.username,
-  password: keepKey(body.password, state.settings.transmission.password),
-}));
-route('POST', '/api/settings/test/oidc', ADMIN, async ({ req, body }) => ({
-  ...(await testOidc({ issuer: trimUrl(body.issuer ?? state.settings.oidc.issuer) })),
-  redirectUri: ssoCallbackUrl(req),
+route('POST', '/api/settings/test/hardcover', ADMIN, async ({ body }) => testHardcover({
+  enabled: true,
+  apiToken: keepKey(body.apiToken, state.settings.hardcover?.apiToken || ''),
 }));
 route('POST', '/api/settings/test/chaptarr', ADMIN, async ({ body }) => testChaptarr({
-  url: trimUrl(body.url ?? state.settings.chaptarr.url),
-  apiKey: keepKey(body.apiKey, state.settings.chaptarr.apiKey),
+  url: trimUrl(body.url ?? state.settings.chaptarr?.url),
+  apiKey: keepKey(body.apiKey, state.settings.chaptarr?.apiKey || ''),
 }));
-route('POST', '/api/settings/test/deluge', ADMIN, async ({ body }) => testDeluge({
-  url: trimUrl(body.url ?? state.settings.deluge.url),
-  password: keepKey(body.password, state.settings.deluge.password),
-  label: body.label ?? state.settings.deluge.label,
+route('POST', '/api/settings/test/sab', ADMIN, async ({ body }) => testSab({
+  url: trimUrl(body.url ?? state.settings.sab.url), apiKey: keepKey(body.apiKey, state.settings.sab.apiKey), category: body.category ?? state.settings.sab.category,
+}));
+route('POST', '/api/settings/test/nzbget', ADMIN, async ({ body }) => testNzbget({
+  url: trimUrl(body.url ?? state.settings.nzbget.url), username: body.username ?? state.settings.nzbget.username,
+  password: keepKey(body.password, state.settings.nzbget.password), category: body.category ?? state.settings.nzbget.category,
+}));
+route('POST', '/api/settings/test/qbit', ADMIN, async ({ body }) => testQbit({
+  url: trimUrl(body.url ?? state.settings.qbit.url), username: body.username ?? state.settings.qbit.username,
+  password: keepKey(body.password, state.settings.qbit.password), category: body.category ?? state.settings.qbit.category,
+}));
+route('POST', '/api/settings/test/transmission', ADMIN, async ({ body }) => testTransmission({
+  url: trimUrl(body.url ?? state.settings.transmission.url), username: body.username ?? state.settings.transmission.username,
+  password: keepKey(body.password, state.settings.transmission.password),
 }));
 route('POST', '/api/settings/test/prowlarr', ADMIN, async ({ body }) => testProwlarr({
-  url: trimUrl(body.url ?? state.settings.prowlarr.url),
-  apiKey: keepKey(body.apiKey, state.settings.prowlarr.apiKey),
+  url: trimUrl(body.url ?? state.settings.prowlarr.url), apiKey: keepKey(body.apiKey, state.settings.prowlarr.apiKey),
 }));
 route('POST', /^\/api\/settings\/test\/notify\/(discord|ntfy)$/, ADMIN, async ({ m, body }) => {
   const stored = state.settings.notifications[m[1]];
@@ -582,17 +452,15 @@ route('POST', /^\/api\/settings\/test\/notify\/(discord|ntfy)$/, ADMIN, async ({
 });
 route('POST', '/api/settings/test/indexer', ADMIN, async ({ body }) => {
   const stored = (state.settings.indexers || []).find((i) => i.id === body.id);
-  return testIndexer({ name: body.name || 'Indexer', url: body.url, apiKey: keepKey(body.apiKey, stored?.apiKey || ''), categories: body.categories });
+  return testIndexer({ name: body.name || 'Indexer', url: body.url, apiKey: keepKey(body.apiKey, stored?.apiKey || ''), categories: body.categories, audioCategories: body.audioCategories });
 });
 
-// ---------- Server ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   try {
     if (p.startsWith('/api/')) {
       const mutating = req.method !== 'GET' && req.method !== 'HEAD';
-      // Cross-site form posts cannot send JSON – this blocks CSRF together with SameSite cookies
       if (mutating && !String(req.headers['content-type'] || '').startsWith('application/json')) throw new UserError('invalid_request', {}, 415);
       const user = sessionUser(req, res);
       for (const r of routes) {
@@ -604,13 +472,12 @@ const server = http.createServer(async (req, res) => {
         if (r.opts.perm && !can(user, r.opts.perm)) throw new UserError('forbidden', {}, 403);
         const body = mutating ? await readBody(req, r.opts.maxBody) : {};
         const out = await r.handler({ req, res, url, m, user, body });
-        if (res.headersSent) return; // the handler answered itself (redirect)
+        if (res.headersSent) return;
         return send(res, 200, out);
       }
       throw new UserError('not_found', {}, 404);
     }
-    // Static files, everything else → index.html (single page app)
-    let file = path.normalize(path.join(PUBLIC, p));
+    let file = path.normalize(path.join(PUBLIC, p === '/' ? 'index.html' : p));
     if (!file.startsWith(PUBLIC) || !fss.existsSync(file) || fss.statSync(file).isDirectory()) file = path.join(PUBLIC, 'index.html');
     const ext = path.extname(file);
     res.writeHead(200, {
@@ -622,12 +489,14 @@ const server = http.createServer(async (req, res) => {
     fss.createReadStream(file).pipe(res);
   } catch (e) {
     if (e instanceof UserError) {
-      // what users see as an error message also belongs in the log (not: signed out, unknown pages)
       if (!['unauthorized', 'not_found', 'already_requested'].includes(e.code)) {
         logWarn(`${req.method} ${p} → ${e.code}`, Object.keys(e.params || {}).length ? JSON.stringify(e.params) : '');
       }
       return send(res, e.status, { error: e.code, params: e.params });
     }
+    if (e.code === 'invalid_book') return send(res, 400, { error: 'invalid_book' });
+    if (e.code === 'invalid_author') return send(res, 400, { error: 'invalid_author' });
+    if (e.code === 'invalid_series') return send(res, 400, { error: 'invalid_series' });
     logError('Error', req.method, p, e.message);
     send(res, 502, { error: 'upstream', params: { message: e.message } });
   }
@@ -636,35 +505,25 @@ const server = http.createServer(async (req, res) => {
 try {
   await loadState();
 } catch (e) {
-  // a data file that cannot be read: stop rather than start empty and overwrite it on the next save
   logError(e.message);
   await flushLog();
   process.exit(1);
 }
-// FOLDER_TEMPLATE or a hand-edited settings.json: imports use the default until the template is fixed
 try { parseFolderTemplate(state.settings.library?.folderTemplate); } catch (e) {
   logWarn(`Library folder template "${state.settings.library?.folderTemplate}" is not valid (${e.code}); imports use {author}/{title}`);
 }
 server.listen(PORT, () => {
-  log(`Spokarr ${VERSION} listening on port ${server.address().port} (Audible ${state.settings.general.region}, language ${contentLanguage()})`);
-  // Only warm up when genres are in use - see warmGenres().
-  if ((state.settings.general.discoverGenres || []).length) setTimeout(() => warmGenres(), 4000);
-  startUpdateCheck(VERSION);
-  if (setupRequired()) log('Setup required: open the web interface and sign in with an Audiobookshelf admin account');
+  log(`Leafarr ${VERSION} listening on port ${server.address().port}`);
+  if (setupRequired()) log('Setup required: open the web interface and create the owner account');
 });
-// `docker stop` sends SIGTERM to node, which runs as PID 1 in the container, where a signal without a
-// handler does nothing: every stop, restart or update waited the full timeout and ended in SIGKILL.
-// Stop taking requests, let the queued saves finish, then exit.
 let stopping = false;
 async function shutdown(signal) {
   if (stopping) return;
   stopping = true;
   log(`${signal} received, shutting down`);
-  setTimeout(() => process.exit(0), 8000).unref(); // never longer than Docker's 10 s
+  setTimeout(() => process.exit(0), 8000).unref();
   server.close();
   server.closeIdleConnections?.();
-  // each save.*() is queued behind the writes still running for that file; one that fails is logged
-  // and must not keep the others from finishing
   await Promise.allSettled(Object.values(save).map((write) => write()));
   await flushLog();
   process.exit(0);
@@ -673,6 +532,4 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 setInterval(poll, 15000);
 poll();
-// followed authors/series and reading lists: each entry has its own interval, this only wakes them up
-setInterval(() => runWatchJobs().catch((e) => log('Background jobs failed:', e.message)), 10 * 60e3);
-setTimeout(() => runWatchJobs().catch((e) => log('Background jobs failed:', e.message)), 60e3);
+setInterval(() => pollWatches().catch((e) => logWarn('Author watches:', e.message)), 30 * 60e3);

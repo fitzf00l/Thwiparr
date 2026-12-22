@@ -1,0 +1,292 @@
+// Catalog facade: Hardcover when configured, otherwise Open Library
+import { state } from './store.mjs';
+import { cached, fetchJson, langName, stripHtml } from './util.mjs';
+import * as hardcover from './hardcover.mjs';
+
+export const validBookId = (id) => /^(OL\d+W|HC\d+)$/.test(String(id || ''));
+export const validAuthorId = (id) => /^(OL\d+A|HC\d+)$/.test(String(id || ''));
+export const validSeriesId = (id) => /^HC\d+$/.test(String(id || ''));
+export const catalogName = () => (hardcover.hardcoverEnabled() ? 'Hardcover' : 'Open Library');
+
+const OL = 'https://openlibrary.org';
+const UA = { 'User-Agent': 'Leafarr/0.4 (book request manager; +https://openlibrary.org)' };
+const SEARCH_FIELDS = 'key,title,author_name,author_key,cover_i,first_publish_year,isbn,language,series_name,series_position,number_of_pages_median,subject';
+
+export const GENRES = [
+  { id: 'fantasy', name: 'Fantasy' },
+  { id: 'science_fiction', name: 'Science fiction' },
+  { id: 'mystery_and_detective_stories', name: 'Mystery' },
+  { id: 'romance', name: 'Romance' },
+  { id: 'thriller', name: 'Thriller' },
+  { id: 'horror', name: 'Horror' },
+  { id: 'history', name: 'History' },
+  { id: 'biography', name: 'Biography' },
+  { id: 'young_adult_fiction', name: 'Young adult' },
+  { id: 'children', name: 'Children' },
+  { id: 'poetry', name: 'Poetry' },
+  { id: 'philosophy', name: 'Philosophy' },
+  { id: 'cooking', name: 'Cooking' },
+  { id: 'travel', name: 'Travel' },
+];
+
+const workId = (key) => String(key || '').replace(/^\/works\//, '').replace(/\/$/, '');
+const coverUrl = (id, size = 'M') => (id ? `https://covers.openlibrary.org/b/id/${id}-${size}.jpg` : '');
+
+function fromSearchDoc(d) {
+  const id = workId(d.key);
+  return {
+    id,
+    title: d.title || 'Untitled',
+    authors: d.author_name || [],
+    authorKeys: d.author_key || [],
+    authorIds: (d.author_key || []).map((k) => String(k).replace(/^\/authors\//, '')),
+    cover: coverUrl(d.cover_i),
+    year: d.first_publish_year || null,
+    isbn: (d.isbn || [])[0] || '',
+    languages: (d.language || []).map(langName),
+    series: d.series_name?.[0] ? { title: d.series_name[0], seq: d.series_position?.[0] || '' } : null,
+    pages: d.number_of_pages_median || null,
+    subjects: (d.subject || []).slice(0, 8),
+  };
+}
+
+function fromSubjectWork(w) {
+  return {
+    id: workId(w.key),
+    title: w.title || 'Untitled',
+    authors: (w.authors || []).map((a) => a.name).filter(Boolean),
+    authorKeys: (w.authors || []).map((a) => String(a.key || '').replace(/^\/authors\//, '')),
+    cover: coverUrl(w.cover_id),
+    year: w.first_publish_year || null,
+    isbn: '',
+    languages: [],
+    series: null,
+    pages: null,
+    subjects: [],
+  };
+}
+
+async function ol(path) {
+  return fetchJson(`${OL}${path}`, { headers: UA }, 20000);
+}
+
+export async function searchCatalog(q, { limit = 24 } = {}) {
+  if (hardcover.hardcoverEnabled()) return hardcover.searchCatalog(q, { limit });
+  const query = String(q || '').trim();
+  if (!query) return [];
+  return cached(`search:${query.toLowerCase()}:${limit}`, 10 * 60e3, async () => {
+    const isbn = query.replace(/[-\s]/g, '');
+    const url = /^\d{9}[\dXx]$|^\d{13}$/.test(isbn)
+      ? `${OL}/search.json?isbn=${encodeURIComponent(isbn)}&limit=${limit}&fields=${SEARCH_FIELDS}`
+      : `${OL}/search.json?q=${encodeURIComponent(query)}&limit=${limit}&fields=${SEARCH_FIELDS}`;
+    const d = await fetchJson(url, { headers: UA }, 20000);
+    return (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id));
+  });
+}
+
+export async function subjectBooks(subject, { limit = 18 } = {}) {
+  if (hardcover.hardcoverEnabled()) return hardcover.subjectBooks(subject, { limit });
+  const id = String(subject || '').trim().toLowerCase().replace(/\s+/g, '_');
+  if (!id) return [];
+  return cached(`subject:${id}:${limit}`, 30 * 60e3, async () => {
+    const q = `subject:${id.replace(/_/g, ' ')}`;
+    const d = await fetchJson(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&fields=${SEARCH_FIELDS}`, { headers: UA }, 20000);
+    const items = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id));
+    if (items.length) return items;
+    const fallback = await ol(`/subjects/${encodeURIComponent(id)}.json?limit=${limit}`);
+    return (fallback.works || []).map(fromSubjectWork).filter((b) => b.id);
+  });
+}
+
+export async function trendingBooks({ limit = 18 } = {}) {
+  if (hardcover.hardcoverEnabled()) return hardcover.trendingBooks({ limit });
+  return cached(`trending:${limit}`, 30 * 60e3, async () => {
+    const d = await ol(`/trending/daily.json?limit=${limit}`);
+    return (d.works || []).map((w) => fromSearchDoc({
+      key: w.key, title: w.title, author_name: w.author_name, author_key: w.author_key,
+      cover_i: w.cover_i, first_publish_year: w.first_publish_year,
+    })).filter((b) => b.id);
+  });
+}
+
+export async function discoverRows(genres, limit = 18) {
+  if (hardcover.hardcoverEnabled()) {
+    const rows = await hardcover.discoverRows(genres, limit);
+    return rows.map((r) => {
+      const meta = GENRES.find((x) => x.id === r.id);
+      return meta ? { ...r, title: meta.name } : r;
+    });
+  }
+  const rows = [{ id: 'trending', title: 'Trending today', items: await trendingBooks({ limit }) }];
+  for (const g of genres || []) {
+    const meta = GENRES.find((x) => x.id === g) || { id: g, name: g.replace(/_/g, ' ') };
+    try {
+      rows.push({ id: meta.id, title: meta.name, items: await subjectBooks(meta.id, { limit }) });
+    } catch { /* skip a genre that Open Library does not know */ }
+  }
+  return rows;
+}
+
+const descText = (d) => (typeof d === 'string' ? d : d?.value || '');
+
+async function authorName(key) {
+  const id = String(key || '').replace(/^\/authors\//, '');
+  if (!id) return '';
+  return cached(`author:${id}`, 24 * 60 * 60e3, async () => {
+    const a = await ol(`/authors/${id}.json`).catch(() => null);
+    return a?.name || '';
+  });
+}
+
+function editionLang(ed) {
+  const key = ed.languages?.[0]?.key || '';
+  return langName(key.replace(/^\/languages\//, ''));
+}
+
+function isEbookFormat(fmt) {
+  return /ebook|e-book|kindle|electronic|digital/i.test(String(fmt || ''));
+}
+
+function isAudiobookFormat(fmt) {
+  return /audio|audible|mp3|m4b|spoken/i.test(String(fmt || ''));
+}
+
+export async function getBook(id) {
+  if (/^HC\d+$/i.test(String(id || ''))) return hardcover.getBook(id);
+  const workKey = workId(id);
+  if (!/^OL\d+W$/.test(workKey)) throw Object.assign(new Error('invalid_book'), { code: 'invalid_book' });
+  return cached(`book:${workKey}`, 30 * 60e3, async () => {
+    const work = await ol(`/works/${workKey}.json`);
+    const authors = [];
+    const authorIds = [];
+    for (const a of work.authors || []) {
+      const key = String(a.author?.key || '').replace(/^\/authors\//, '');
+      const name = await authorName(a.author?.key);
+      if (name) authors.push(name);
+      if (/^OL\d+A$/.test(key)) authorIds.push(key);
+    }
+    const editionsRaw = await ol(`/works/${workKey}/editions.json?limit=40`).catch(() => ({ entries: [] }));
+    const editions = (editionsRaw.entries || []).map((ed) => ({
+      id: String(ed.key || '').replace(/^\/books\//, ''),
+      title: ed.title || work.title,
+      language: editionLang(ed),
+      format: ed.physical_format || '',
+      ebook: isEbookFormat(ed.physical_format),
+      audiobook: isAudiobookFormat(ed.physical_format),
+      isbn: (ed.isbn_13 || ed.isbn_10 || [])[0] || '',
+      publisher: (ed.publishers || [])[0] || '',
+      year: String(ed.publish_date || '').match(/\d{4}/)?.[0] || '',
+      pages: ed.number_of_pages || null,
+      cover: coverUrl(ed.covers?.[0], 'L'),
+    }));
+    const want = langName(state.settings?.general?.contentLanguage || 'english');
+    const langScore = (e) => (e.language === want ? 4 : e.language === 'english' ? 2 : 0) + (e.ebook ? 2 : 0) + (e.isbn ? 1 : 0);
+    editions.sort((a, b) => langScore(b) - langScore(a));
+    const pick = editions[0] || null;
+    return {
+      id: workKey,
+      title: work.title || 'Untitled',
+      authors,
+      authorIds,
+      description: stripHtml(descText(work.description)),
+      subjects: (work.subjects || []).filter((s) => !/^nyt:|^award:|^series:/i.test(s)).slice(0, 12),
+      cover: coverUrl(work.covers?.find((c) => c > 0), 'L') || pick?.cover || '',
+      year: pick?.year || null,
+      isbn: pick?.isbn || '',
+      language: pick?.language || 'english',
+      pages: pick?.pages || null,
+      series: null,
+      editions: [
+        ...editions.filter((e) => e.ebook).slice(0, 12),
+        ...editions.filter((e) => e.audiobook).slice(0, 8),
+        ...editions.filter((e) => !e.ebook && !e.audiobook).slice(0, 8),
+      ],
+    };
+  });
+}
+
+export async function searchAuthors(q, { limit = 12 } = {}) {
+  if (hardcover.hardcoverEnabled()) return hardcover.searchAuthors(q, { limit });
+  const query = String(q || '').trim();
+  if (!query) return [];
+  return cached(`ol:authors:${query.toLowerCase()}:${limit}`, 10 * 60e3, async () => {
+    const d = await fetchJson(`${OL}/search/authors.json?q=${encodeURIComponent(query)}&limit=${limit}`, { headers: UA }, 20000);
+    return (d.docs || []).map((a) => ({
+      foreignId: String(a.key || '').replace(/^\/authors\//, ''),
+      name: a.name || 'Unknown',
+      image: '',
+      booksCount: a.work_count || 0,
+      overview: '',
+    })).filter((a) => /^OL\d+A$/.test(a.foreignId));
+  });
+}
+
+export async function getAuthor(id) {
+  if (/^HC\d+$/i.test(String(id || ''))) return hardcover.getAuthor(id);
+  const key = String(id || '').replace(/^\/authors\//, '');
+  if (!/^OL\d+A$/.test(key)) throw Object.assign(new Error('invalid_author'), { code: 'invalid_author' });
+  return cached(`ol:author:${key}`, 30 * 60e3, async () => {
+    const a = await ol(`/authors/${key}.json`);
+    return {
+      foreignId: key,
+      name: a.name || 'Unknown',
+      image: a.photos?.[0] > 0 ? `https://covers.openlibrary.org/a/id/${a.photos[0]}-M.jpg` : '',
+      booksCount: 0,
+      overview: stripHtml(descText(a.bio)),
+      series: [],
+    };
+  });
+}
+
+export async function authorBooks(id, { limit = 200 } = {}) {
+  if (/^HC\d+$/i.test(String(id || ''))) return hardcover.authorBooks(id, { limit });
+  const key = String(id || '').replace(/^\/authors\//, '');
+  if (!/^OL\d+A$/.test(key)) throw Object.assign(new Error('invalid_author'), { code: 'invalid_author' });
+  return cached(`ol:authorbooks:${key}:${limit}`, 30 * 60e3, async () => {
+    const d = await ol(`/authors/${key}/works.json?limit=${Math.min(200, limit)}`);
+    const author = await getAuthor(key);
+    return (d.entries || []).map((w) => ({
+      id: workId(w.key),
+      title: w.title || 'Untitled',
+      authors: [author.name],
+      authorIds: [key],
+      cover: coverUrl(w.covers?.find((c) => c > 0)),
+      year: null,
+      isbn: '',
+      series: null,
+    })).filter((b) => /^OL\d+W$/.test(b.id));
+  });
+}
+
+export async function searchSeries(q, { limit = 12 } = {}) {
+  if (hardcover.hardcoverEnabled()) return hardcover.searchSeries(q, { limit });
+  return [];
+}
+
+export async function getSeries(id) {
+  if (/^HC\d+$/i.test(String(id || ''))) return hardcover.getSeries(id);
+  throw Object.assign(new Error('invalid_series'), { code: 'invalid_series' });
+}
+
+export async function seriesBooks(id, { limit = 80 } = {}) {
+  if (/^HC\d+$/i.test(String(id || ''))) return hardcover.seriesBooks(id, { limit });
+  throw Object.assign(new Error('invalid_series'), { code: 'invalid_series' });
+}
+
+export function applyEdition(book, editionId) {
+  if (!editionId) return book;
+  const ed = (book.editions || []).find((e) => e.id === editionId);
+  if (!ed) return book;
+  return {
+    ...book,
+    title: ed.title || book.title,
+    language: ed.language || book.language,
+    isbn: ed.isbn || book.isbn,
+    year: ed.year || book.year,
+    pages: ed.pages || book.pages,
+    cover: ed.cover || book.cover,
+    editionId: ed.id,
+    format: ed.format,
+    publisher: ed.publisher,
+  };
+}

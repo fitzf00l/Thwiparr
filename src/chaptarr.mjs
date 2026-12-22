@@ -1,267 +1,344 @@
-// Chaptarr as the backend: Spokarr keeps users, requests and approval, Chaptarr finds, downloads and
-// imports the book (like Seerr hands requests to Sonarr/Radarr). Readarr-style API v1 with X-Api-Key.
-// Chaptarr has its own book ids (Goodreads/Hardcover), not ASINs – the book is matched by title and
-// author, and only the requested book is monitored, not the rest of the author's work.
-import { state } from './store.mjs';
-import { cleanTitle, norm, trimUrl, UserError } from './util.mjs';
-import { volumeOf } from './util.mjs';
+// Chaptarr library client: lookup, add, monitor, and search ebooks and audiobooks
+import { mediaOf, state } from './store.mjs';
+import { cached, cleanTitle, firstAuthor, logWarn, norm, trimUrl, uncache, UserError } from './util.mjs';
 
-export const chaptarrEnabled = (c = state.settings.chaptarr) => !!c && c.enabled === true && !!c.url && !!c.apiKey;
+const headers = (conf) => ({ 'X-Api-Key': conf.apiKey, Accept: 'application/json', 'Content-Type': 'application/json' });
 
-async function api(conf, method, path, body, { ms = 60000, timeout = '', missing = '' } = {}) {
-  let r;
-  try {
-    r = await fetch(`${trimUrl(conf.url)}/api/v1${path}`, {
-      method,
-      headers: { 'X-Api-Key': conf.apiKey || '', Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(ms),
-    });
-  } catch (e) {
-    // a search of Chaptarr's indexers that takes too long is not a Chaptarr that is down
-    if (timeout && e?.name === 'TimeoutError') throw new UserError(timeout);
-    throw new UserError('chaptarr_unreachable', { url: trimUrl(conf.url) });
-  }
-  if (r.status === 401) throw new UserError('chaptarr_bad_key');
-  if (r.status === 404 && missing) throw new UserError(missing);
-  if (r.status === 404) return null;
-  const text = await r.text();
-  let d = null;
-  try { d = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
-  if (!r.ok) {
-    const message = Array.isArray(d) ? d.map((x) => x.errorMessage).filter(Boolean).join('; ') : d?.title || d?.message || text.slice(0, 200);
-    throw new UserError('chaptarr_error', { status: r.status, message });
-  }
-  return d;
+export const chaptarrEnabled = (conf = state.settings?.chaptarr) =>
+  !!conf && conf.enabled === true && !!(conf.url && conf.apiKey);
+
+export function hardcoverForeignId(bookId) {
+  const m = String(bookId || '').match(/^HC(\d+)$/i);
+  return m ? `hc:${m[1]}` : '';
 }
 
-/** Connection test: version plus what can be picked in the settings (audiobook folders and profiles). */
+export function bookHasFile(book) {
+  return !!(book?.hasFiles || Number(book?.statistics?.bookFileCount) > 0 || Number(book?.statistics?.availableBookCount) > 0);
+}
+
+const titleKey = (title) => norm(cleanTitle(title));
+const authorKey = (name) => norm(firstAuthor(name));
+
+export function lookupTerm(book) {
+  return hardcoverForeignId(book?.id) || [book?.title, firstAuthor((book?.authors || [])[0] || book?.author || '')].filter(Boolean).join(' ');
+}
+
+export function pickLookup(hits, book) {
+  const list = Array.isArray(hits) ? hits : [];
+  if (!list.length) return null;
+  const wantHc = hardcoverForeignId(book?.id);
+  const wantTitle = titleKey(book?.title);
+  const wantAuthor = authorKey((book?.authors || [])[0] || '');
+  const scored = list.map((hit, i) => {
+    const title = titleKey(hit.title);
+    const author = authorKey(hit.author?.authorName || hit.authorTitle || '');
+    let score = 0;
+    if (wantHc && (hit.foreignBookId === wantHc || hit.hardcoverBookId === wantHc)) score += 50;
+    if (title === wantTitle) score += 20;
+    else if (wantTitle && (title.includes(wantTitle) || wantTitle.includes(title))) score += 8;
+    if (wantAuthor && author === wantAuthor) score += 12;
+    else if (wantAuthor && author && (author.includes(wantAuthor) || wantAuthor.includes(author))) score += 4;
+    if (/summary|study guide|workbook|analysis/i.test(hit.title || '')) score -= 20;
+    return { hit, score, i };
+  }).sort((a, b) => b.score - a.score || a.i - b.i);
+  return scored[0].score > 0 ? scored[0].hit : list[0];
+}
+
+export function matchLibraryBook(books, book, mediaType) {
+  const media = mediaOf(mediaType);
+  const wantHc = hardcoverForeignId(book?.id);
+  const wantTitle = titleKey(book?.title);
+  const wantAuthor = authorKey((book?.authors || [])[0] || '');
+  const rows = (books || []).filter((row) => mediaOf(row.mediaType) === media);
+  const ranked = rows.map((row) => {
+    let score = 0;
+    if (wantHc && (row.hardcoverBookId === wantHc || row.foreignBookId === wantHc)) score += 40;
+    const title = titleKey(row.title);
+    if (title === wantTitle) score += 16;
+    else if (wantTitle && title && (title.includes(wantTitle) || wantTitle.includes(title))) score += 6;
+    const author = authorKey(row.author?.authorName || row.authorName || '');
+    if (wantAuthor && author && author === wantAuthor) score += 8;
+    if (bookHasFile(row)) score += 5;
+    return { row, score };
+  }).filter((x) => x.score >= 16).sort((a, b) => b.score - a.score);
+  return ranked[0]?.row || null;
+}
+
+async function chaptarrFetch(conf, path, { method = 'GET', body, timeout = 20000 } = {}) {
+  const base = trimUrl(conf.url);
+  let r;
+  try {
+    r = await fetch(`${base}${path}`, {
+      method,
+      headers: headers(conf),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    });
+  } catch {
+    throw new UserError('chaptarr_unreachable', { url: base });
+  }
+  if (r.status === 401 || r.status === 403) throw new UserError('chaptarr_bad_key');
+  const text = await r.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = text; }
+  }
+  if (!r.ok) {
+    const message = Array.isArray(data) ? data.map((x) => x.errorMessage || x.message).filter(Boolean).join('; ')
+      : data?.message || data?.error || `${base} responded ${r.status}`;
+    throw new UserError('chaptarr_error', { message, status: r.status }, r.status >= 500 ? 502 : 400);
+  }
+  return data;
+}
+
+function confOf(conf = state.settings?.chaptarr) {
+  if (!conf?.url || !conf?.apiKey) throw new UserError('chaptarr_incomplete');
+  return conf;
+}
+
 export async function testChaptarr(conf) {
-  const st = await api(conf, 'GET', '/system/status');
-  if (!st || !/chaptarr|readarr/i.test(st.appName || '')) throw new UserError('chaptarr_not_chaptarr');
-  const [folders, quality, metadata] = await Promise.all([
-    api(conf, 'GET', '/rootfolder'), api(conf, 'GET', '/qualityprofile'), api(conf, 'GET', '/metadataprofile'),
+  const c = confOf({ ...state.settings?.chaptarr, ...conf, apiKey: conf?.apiKey || state.settings?.chaptarr?.apiKey });
+  const status = await chaptarrFetch(c, '/api/v1/system/status', { timeout: 10000 });
+  const [roots, quality, metadata] = await Promise.all([
+    chaptarrFetch(c, '/api/v1/rootfolder', { timeout: 10000 }),
+    chaptarrFetch(c, '/api/v1/qualityprofile', { timeout: 10000 }),
+    chaptarrFetch(c, '/api/v1/metadataprofile', { timeout: 10000 }),
   ]);
-  const audio = (p) => p.profileType === 'audiobook' || p.profileType === 1 || /audio/i.test(p.name || '');
+  const folders = Array.isArray(roots) ? roots : [];
+  const profiles = Array.isArray(quality) ? quality : [];
+  const metas = Array.isArray(metadata) ? metadata : [];
+  const ebookRoot = folders.find((f) => f.isEffectiveDefaultEbook || f.ebook || /ebook/i.test(f.name || f.path || '')) || folders[0];
+  const audioRoot = folders.find((f) => f.isEffectiveDefaultAudiobook || f.audiobook || /audio/i.test(f.name || f.path || '')) || folders[1] || folders[0];
+  const ebookQuality = profiles.find((p) => p.profileType === 'ebook') || profiles[0];
+  const audioQuality = profiles.find((p) => p.profileType === 'audiobook') || profiles[1] || profiles[0];
+  const ebookMeta = metas.find((p) => Number(p.profileType) === 2) || metas.find((p) => /ebook/i.test(p.name || ''));
+  const audioMeta = metas.find((p) => Number(p.profileType) === 1) || metas.find((p) => /audio/i.test(p.name || ''));
   return {
-    version: st.version || '', categoryExists: true,
-    // folderType 1 = audiobooks; a folder that also takes ebooks next to them works as well
-    rootFolders: (folders || []).filter((f) => f.folderType === 1 || f.audiobookQualityProfileId || f.isEffectiveDefaultAudiobook)
-      .map((f) => ({ path: f.path, name: f.name || f.path, qualityProfileId: f.audiobookQualityProfileId || null, metadataProfileId: f.audiobookMetadataProfileId || null })),
-    qualityProfiles: (quality || []).filter(audio).map((p) => ({ id: p.id, name: p.name })),
-    metadataProfiles: (metadata || []).filter(audio).map((p) => ({ id: p.id, name: p.name })),
+    version: status?.version || '',
+    appName: status?.appName || 'Chaptarr',
+    roots: folders.map((f) => ({ id: f.id, name: f.name, path: f.path, ebook: !!f.ebook, audiobook: !!f.audiobook })),
+    qualityProfiles: profiles.map((p) => ({ id: p.id, name: p.name, profileType: p.profileType })),
+    metadataProfiles: metas.map((p) => ({ id: p.id, name: p.name, profileType: p.profileType })),
+    defaults: {
+      ebookRoot: ebookRoot?.path || '',
+      audiobookRoot: audioRoot?.path || '',
+      ebookQualityProfileId: ebookQuality?.id || 0,
+      audiobookQualityProfileId: audioQuality?.id || 0,
+      ebookMetadataProfileId: ebookMeta?.id || 0,
+      audiobookMetadataProfileId: audioMeta?.id || 0,
+    },
   };
 }
 
-const STOP = new Set(['the', 'a', 'an', 'and', 'of', 'der', 'die', 'das', 'und', 'ein', 'eine', 'le', 'la', 'les']);
-// Series suffixes differ between Audible ("…, Book 3", "Band 3") and Chaptarr ("(Harry Potter, #3)"),
-// so they are left out of the comparison
-const SERIES_SUFFIX = /[,:–-]?\s*\b(book|band|teil|folge|volume|vol|episode|tome|part|buch)\s*\d+\b.*$/i;
-const words = (s) => [...new Set(norm(cleanTitle(s).replace(SERIES_SUFFIX, '')).split(' ').filter((w) => w.length > 1 && !STOP.has(w)))];
-// Collections and companion books carry the title as well – they are never the requested book
-const NOT_THE_BOOK = /\b(collection|box ?set|boxed set|books? \d+ ?[-–] ?\d+|omnibus|workbook|study guide|summary|sammelband|gesamtausgabe)\b/i;
-
-// True when `candTitle` is `title` followed by a subtitle (": …" or " – …") or an alternate title
-// (", or …": "The Hobbit, or There and Back Again")
-function isTitleWithSubtitle(title, candTitle) {
-  const want = cleanTitle(title).toLowerCase();
-  const have = cleanTitle(candTitle).toLowerCase();
-  return !!want && have.startsWith(want) && /^(\s*[:–—]|\s+-\s|,\s+or\s)/.test(have.slice(want.length));
+function chosen(conf, detected) {
+  return {
+    ebookRoot: conf.ebookRoot || detected.ebookRoot,
+    audiobookRoot: conf.audiobookRoot || detected.audiobookRoot,
+    ebookQualityProfileId: Number(conf.ebookQualityProfileId) || detected.ebookQualityProfileId,
+    audiobookQualityProfileId: Number(conf.audiobookQualityProfileId) || detected.audiobookQualityProfileId,
+    ebookMetadataProfileId: Number(conf.ebookMetadataProfileId) || detected.ebookMetadataProfileId,
+    audiobookMetadataProfileId: Number(conf.audiobookMetadataProfileId) || detected.audiobookMetadataProfileId,
+  };
 }
 
-const NAME_SUFFIX = new Set(['jr', 'sr', 'ii', 'iii', 'iv', 'phd']);
-
-/**
- * How well a Chaptarr lookup result fits the requested book: the author has to match, then the title
- * words. Extra words count against it, so "… Student Workbook" or "Summary of …" lose against the
- * book itself.
- */
-export function matchScore(book, cand) {
-  const candAuthor = norm(cand.author?.authorName || '');
-  const authorOk = (book.authors || []).some((a) => {
-    // a name suffix is not the surname: "Kurt Vonnegut Jr." in a reading list is "Kurt Vonnegut" on Audible (#114)
-    const parts = norm(a).split(' ').filter((w) => w.length > 1 && !NAME_SUFFIX.has(w));
-    const last = parts[parts.length - 1];
-    return last && candAuthor.split(' ').includes(last);
-  });
-  if (!authorOk) return 0;
-  if (cand.isOmnibus || (NOT_THE_BOOK.test(cand.title || '') && !NOT_THE_BOOK.test(book.title || ''))) return 0;
-  const want = words(book.title);
-  if (!want.length) return 0;
-  // another volume of the same series: "Azarinth Healer: Book 1" is not "… Book 2", "Folge 199" not "Folge 200"
-  const wantVol = volumeOf(book.rawTitle) ?? volumeOf(book.title) ?? volumeOf(book.subtitle);
-  const candVol = volumeOf(cand.title) ?? volumeOf(cand.subtitle);
-  if (wantVol != null && candVol != null && wantVol !== candVol) return 0;
-  const have = words(cand.title);
-  const hit = want.filter((w) => have.includes(w)).length / want.length;
-  if (hit < 0.75) return 0;
-  const extra = have.filter((w) => !want.includes(w)).length / Math.max(1, have.length);
-  // more than half of the candidate's title is something else: a companion book, not the book –
-  // unless it is only the requested title plus a subtitle ("Start With Why" is listed as
-  // "Start with Why: How Great Leaders Inspire Everyone to Take Action")
-  if (extra > 0.5 && !isTitleWithSubtitle(book.title, cand.title)) return 0;
-  return hit - extra;
-}
-
-async function lookup(conf, term) {
-  return (await api(conf, 'GET', `/book/lookup?term=${encodeURIComponent(term)}`)) || [];
-}
-
-/** True for a 10-character value with a valid ISBN-10 check digit (most print-linked ASINs are one). */
-export function isIsbn10(v) {
-  if (!/^\d{9}[\dX]$/i.test(v || '')) return false;
-  const sum = [...v.toUpperCase()].reduce((a, ch, i) => a + (ch === 'X' ? 10 : Number(ch)) * (10 - i), 0);
-  return sum % 11 === 0;
-}
-
-/** Finds the book in Chaptarr, adds it (monitored, audiobook) and starts the search. */
-export async function sendToChaptarr(book) {
-  const sent = await addToChaptarr(book);
-  await api(state.settings.chaptarr, 'POST', '/command', { name: 'BookSearch', bookIds: [sent.ref] });
-  return sent;
-}
-
-/**
- * Finds the book in Chaptarr and adds it as an audiobook, without starting a search. `monitored: false`
- * only looks: a book added for "View releases" must not be grabbed by Chaptarr on its own, and a book
- * that is already there keeps the state it has (#28).
- */
-async function addToChaptarr(book, { monitored = true } = {}) {
-  const conf = state.settings.chaptarr;
-  if (!conf.rootFolder || !conf.qualityProfileId || !conf.metadataProfileId) throw new UserError('chaptarr_incomplete');
-  const title = cleanTitle(book.title);
-  const pick = (list) => list.map((c) => ({ c, s: matchScore(book, c) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s)[0];
-  // Chaptarr knows isbn:<isbn10/13>, not ASINs: a 10-character ASIN that is a valid ISBN-10 is tried first
-  let best = isIsbn10(book.asin) ? pick(await lookup(conf, `isbn:${book.asin.toUpperCase()}`)) : null;
-  let cands;
-  if (!best) {
-    cands = await lookup(conf, `${title} ${book.authors[0] || ''}`.trim());
-    best = pick(cands);
+async function libraryConfig(conf) {
+  const detected = (await testChaptarr(conf)).defaults;
+  const cfg = chosen(conf, detected);
+  if (!cfg.ebookRoot || !cfg.audiobookRoot || !cfg.ebookQualityProfileId || !cfg.audiobookQualityProfileId || !cfg.ebookMetadataProfileId || !cfg.audiobookMetadataProfileId) {
+    throw new UserError('chaptarr_incomplete');
   }
-  if (!best) {
-    cands = await lookup(conf, title);
-    best = pick(cands);
+  return cfg;
+}
+
+export async function chaptarrAvailability(book, conf = state.settings?.chaptarr) {
+  if (!chaptarrEnabled(conf) || !book?.title) return { ebook: false, audiobook: false };
+  const term = lookupTerm(book);
+  if (!term) return { ebook: false, audiobook: false };
+  try {
+    return await cached(`chaptarr:avail:${trimUrl(conf.url)}:${term.toLowerCase()}`, 60e3, async () => {
+      const hits = await chaptarrFetch(conf, `/api/v1/book/lookup?term=${encodeURIComponent(term)}`, { timeout: 30000 });
+      const hit = pickLookup(hits, book);
+      return {
+        ebook: (hit?.localEbookBooks || []).some((row) => row?.hasFiles),
+        audiobook: (hit?.localAudiobookBooks || []).some((row) => row?.hasFiles),
+      };
+    });
+  } catch (e) {
+    logWarn('Chaptarr availability:', e.params?.message || e.code || e.message);
+    return { ebook: false, audiobook: false };
   }
-  if (!best) throw new UserError('chaptarr_no_match', { title });
-  const cand = best.c;
+}
 
-  // Already in Chaptarr (requested before, or part of the library)?
-  let existing = null;
-  if (Number(cand.localBookId)) existing = await api(conf, 'GET', `/book/${Number(cand.localBookId)}`);
-  if (!existing) existing = ((await api(conf, 'GET', '/book')) || []).find((b) => b.foreignBookId === cand.foreignBookId) || null;
+async function findAuthor(conf, hit) {
+  const authors = await chaptarrFetch(conf, '/api/v1/author', { timeout: 30000 });
+  const list = Array.isArray(authors) ? authors : [];
+  const id = Number(hit?.author?.id || hit?.authorId) || 0;
+  if (id) {
+    const byId = list.find((a) => a.id === id);
+    if (byId) return byId;
+  }
+  const fid = hit?.author?.foreignAuthorId || '';
+  if (fid) {
+    const byFid = list.find((a) => a.foreignAuthorId === fid);
+    if (byFid) return byFid;
+  }
+  const want = authorKey(hit?.author?.authorName || '');
+  const named = list.filter((a) => authorKey(a.authorName) === want);
+  return named.length === 1 ? named[0] : null;
+}
 
-  let bookId;
-  if (existing) {
-    bookId = existing.id;
-    if (monitored && (!existing.monitored || existing.audiobookMonitored === false)) {
-      await api(conf, 'PUT', '/book/monitor', { bookIds: [bookId], monitored: true });
+async function booksForAuthor(conf, authorId) {
+  if (!authorId) return [];
+  const books = await chaptarrFetch(conf, `/api/v1/book?authorId=${authorId}`, { timeout: 30000 });
+  return Array.isArray(books) ? books : [];
+}
+
+function editionForAdd(ed) {
+  return {
+    ...ed,
+    monitored: true,
+    links: Array.isArray(ed?.links) ? ed.links : [],
+    images: Array.isArray(ed?.images) ? ed.images : [],
+  };
+}
+
+async function ensureAuthorFormat(conf, author, mediaType, cfg) {
+  if (!author?.id) return author;
+  const media = mediaOf(mediaType);
+  const needsAudio = media === 'audiobook' && (!author.audiobookRootFolderPath || !author.audiobookQualityProfileId || !author.audiobookMetadataProfileId || author.audiobookMonitorFuture === false);
+  const needsEbook = media === 'ebook' && (!author.ebookRootFolderPath || !author.ebookQualityProfileId || !author.ebookMetadataProfileId || author.ebookMonitorFuture === false);
+  if (!needsAudio && !needsEbook) return author;
+  const full = await chaptarrFetch(conf, `/api/v1/author/${author.id}`);
+  const patch = {
+    ...full,
+    monitored: true,
+    ebookRootFolderPath: full.ebookRootFolderPath || cfg.ebookRoot,
+    audiobookRootFolderPath: full.audiobookRootFolderPath || cfg.audiobookRoot,
+    ebookQualityProfileId: full.ebookQualityProfileId || cfg.ebookQualityProfileId,
+    audiobookQualityProfileId: full.audiobookQualityProfileId || cfg.audiobookQualityProfileId,
+    ebookMetadataProfileId: full.ebookMetadataProfileId || cfg.ebookMetadataProfileId,
+    audiobookMetadataProfileId: full.audiobookMetadataProfileId || cfg.audiobookMetadataProfileId,
+    ebookMonitorFuture: media === 'ebook' ? true : full.ebookMonitorFuture,
+    audiobookMonitorFuture: media === 'audiobook' ? true : full.audiobookMonitorFuture,
+  };
+  return chaptarrFetch(conf, `/api/v1/author/${author.id}`, { method: 'PUT', body: patch });
+}
+
+async function monitorAndSearch(conf, bookId) {
+  await chaptarrFetch(conf, '/api/v1/book/monitor', { method: 'PUT', body: { bookIds: [bookId], monitored: true } });
+  const fresh = await chaptarrFetch(conf, `/api/v1/book/${bookId}`);
+  await chaptarrFetch(conf, '/api/v1/command', { method: 'POST', body: { name: 'BookSearch', bookIds: [bookId] } });
+  uncache('chaptarr:library:');
+  return fresh;
+}
+
+async function addBook(conf, hit, book, mediaType, cfg, author) {
+  const media = mediaOf(mediaType);
+  const quality = media === 'audiobook' ? cfg.audiobookQualityProfileId : cfg.ebookQualityProfileId;
+  const metadata = media === 'audiobook' ? cfg.audiobookMetadataProfileId : cfg.ebookMetadataProfileId;
+  const root = media === 'audiobook' ? cfg.audiobookRoot : cfg.ebookRoot;
+  const authorName = hit.author?.authorName || (book.authors || [])[0] || '';
+  const body = {
+    foreignBookId: hit.foreignBookId,
+    title: hit.title || book.title,
+    titleSlug: hit.titleSlug || '',
+    monitored: true,
+    anyEditionOk: true,
+    mediaType: media,
+    ebookMonitored: media === 'ebook',
+    audiobookMonitored: media === 'audiobook',
+    rootFolderPath: root,
+    ebookQualityProfileId: cfg.ebookQualityProfileId,
+    audiobookQualityProfileId: cfg.audiobookQualityProfileId,
+    ebookMetadataProfileId: cfg.ebookMetadataProfileId,
+    audiobookMetadataProfileId: cfg.audiobookMetadataProfileId,
+    ebookRootFolderPath: cfg.ebookRoot,
+    audiobookRootFolderPath: cfg.audiobookRoot,
+    authorId: author?.id || undefined,
+    author: {
+      id: author?.id || 0,
+      authorName,
+      foreignAuthorId: hit.author?.foreignAuthorId || author?.foreignAuthorId || '',
+      qualityProfileId: quality,
+      metadataProfileId: metadata,
+      rootFolderPath: root,
+      ebookQualityProfileId: cfg.ebookQualityProfileId,
+      audiobookQualityProfileId: cfg.audiobookQualityProfileId,
+      ebookMetadataProfileId: cfg.ebookMetadataProfileId,
+      audiobookMetadataProfileId: cfg.audiobookMetadataProfileId,
+      ebookRootFolderPath: cfg.ebookRoot,
+      audiobookRootFolderPath: cfg.audiobookRoot,
+      ebookMonitorFuture: media === 'ebook' || !!author?.ebookMonitorFuture,
+      audiobookMonitorFuture: media === 'audiobook' || !!author?.audiobookMonitorFuture,
+      monitored: true,
+      addOptions: { monitor: 'specificBook' },
+    },
+    addOptions: { searchForNewBook: true },
+    editions: (hit.editions || []).map(editionForAdd),
+  };
+  return chaptarrFetch(conf, '/api/v1/book', { method: 'POST', body, timeout: 60000 });
+}
+
+async function waitForBook(conf, authorId, book, mediaType) {
+  for (let i = 0; i < 8; i++) {
+    const rows = await booksForAuthor(conf, authorId);
+    const match = matchLibraryBook(rows, book, mediaType);
+    if (match) return match;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return null;
+}
+
+export async function fulfillInChaptarr(book, mediaType, conf = state.settings?.chaptarr) {
+  const c = confOf(conf);
+  const media = mediaOf(mediaType);
+  const cfg = await libraryConfig(c);
+  const term = lookupTerm(book);
+  if (!term) throw new UserError('chaptarr_not_found');
+  const hits = await chaptarrFetch(c, `/api/v1/book/lookup?term=${encodeURIComponent(term)}`, { timeout: 30000 });
+  const hit = pickLookup(hits, book);
+  if (!hit?.foreignBookId) throw new UserError('chaptarr_not_found');
+  let author = await findAuthor(c, hit);
+  if (author) author = await ensureAuthorFormat(c, author, media, cfg);
+  const localRows = media === 'audiobook' ? (hit.localAudiobookBooks || []) : (hit.localEbookBooks || []);
+  const existingRows = author ? await booksForAuthor(c, author.id) : [];
+  let row = matchLibraryBook(existingRows, { ...book, id: book.id || '' }, media)
+    || matchLibraryBook(existingRows, { title: hit.title, authors: [hit.author?.authorName], id: hit.hardcoverBookId ? `HC${String(hit.hardcoverBookId).replace(/^hc:/, '')}` : book.id }, media)
+    || localRows.find((item) => item?.id) || null;
+  if (row?.id && row.hasFiles === undefined) row = existingRows.find((item) => item.id === row.id) || await chaptarrFetch(c, `/api/v1/book/${row.id}`).catch(() => row);
+  if (row && bookHasFile(row)) return { bookId: row.id, authorId: row.authorId || author?.id, available: true, title: row.title };
+  if (!row) {
+    const added = await addBook(c, hit, book, media, cfg, author);
+    if (added?.id) row = added;
+    else {
+      author = author || await findAuthor(c, hit);
+      row = await waitForBook(c, author?.id, book, media);
     }
-  } else {
-    const body = {
-      ...cand,
-      monitored, audiobookMonitored: monitored, ebookMonitored: false, mediaType: 'audiobook',
-      addOptions: { addType: 'manual', searchForNewBook: false },
-      author: {
-        ...cand.author,
-        qualityProfileId: Number(conf.qualityProfileId), metadataProfileId: Number(conf.metadataProfileId),
-        rootFolderPath: conf.rootFolder, monitored: false, monitorNewItems: 'none',
-        addOptions: { monitor: 'none', searchForMissingBooks: false },
-      },
-    };
-    const added = await api(conf, 'POST', '/book', body);
-    bookId = added?.id || ((await api(conf, 'GET', '/book')) || []).find((b) => b.foreignBookId === cand.foreignBookId)?.id;
   }
-  if (!bookId) throw new UserError('chaptarr_error', { status: '', message: 'book was not added' });
-  return { ref: bookId, title: cand.title };
+  if (!row?.id) throw new UserError('chaptarr_error', { message: 'Chaptarr did not return the requested book' });
+  if (bookHasFile(row)) return { bookId: row.id, authorId: row.authorId || author?.id, available: true, title: row.title };
+  const monitored = await monitorAndSearch(c, row.id);
+  return { bookId: row.id, authorId: row.authorId || author?.id || monitored?.authorId, available: bookHasFile(monitored), title: row.title };
 }
 
-// Chaptarr answers a release search only once all its indexers have answered
-const RELEASE_SEARCH_MS = 150e3;
-
-/**
- * Chaptarr as the indexer: the releases Chaptarr's own indexers have for the book, for "View releases"
- * when Spokarr has no indexer of its own (#28). Chaptarr searches by book, not by text, so the book has
- * to be known to Chaptarr. Releases Chaptarr would not grab by itself are listed too, with `rejected`.
- */
-export async function chaptarrReleases(book) {
-  const conf = state.settings.chaptarr;
-  const sent = await addToChaptarr(book, { monitored: false });
-  const d = await api(conf, 'GET', `/release?bookId=${sent.ref}`, null, { ms: RELEASE_SEARCH_MS, timeout: 'chaptarr_timeout' });
-  // an older Chaptarr (like Readarr) answers with the plain list
-  const shown = Array.isArray(d) ? d : d?.releases || [];
-  const hidden = Array.isArray(d) ? [] : d?.hiddenReleases || [];
-  if (!shown.length && !hidden.length && d && !Array.isArray(d)) {
-    // "no results" would send one looking for the book, when it is an indexer that is missing or failed
-    if (Number(d.indexersFailed) > 0) throw new UserError('chaptarr_indexers_failed', { count: Number(d.indexersFailed) });
-    if (d.indexersQueried === 0) throw new UserError('chaptarr_no_indexers');
-  }
-  const seen = new Set();
-  return [...shown, ...hidden.map((r) => ({ ...r, rejected: true }))].filter((r) => r.guid && r.indexerId != null).map((r) => ({
-    title: r.title || '',
-    // one release can be on several of Chaptarr's indexers under the same guid
-    guid: `chaptarr:${r.indexerId}:${r.guid}`,
-    link: '',
-    size: Number(r.size) || 0,
-    cats: [],
-    pubDate: r.publishDate || '',
-    indexer: r.indexer ? `${r.indexer} (Chaptarr)` : 'Chaptarr',
-    indexerId: `chaptarr:${r.indexerId}`,
-    protocol: r.protocol === 'torrent' ? 'torrent' : 'usenet',
-    seeders: r.protocol === 'torrent' && r.seeders != null && r.seeders !== '' ? Number(r.seeders) || 0 : null,
-    via: 'chaptarr',
-    rejected: r.rejected === true || r.downloadAllowed === false,
-    chaptarr: { bookId: sent.ref, indexerId: r.indexerId, guid: r.guid },
-  })).filter((r) => !seen.has(r.guid) && seen.add(r.guid));
-}
-
-/**
- * Has Chaptarr download a release from its last search for the book. Chaptarr keeps a search for a while
- * only; the caller searches right before, so the release is still known.
- */
-export async function chaptarrGrab(rel) {
-  const conf = state.settings.chaptarr;
-  const { bookId, indexerId, guid } = rel.chaptarr;
-  await api(conf, 'POST', '/release', { guid, indexerId, bookId }, { missing: 'chaptarr_release_gone' });
-  // monitored from now on, as a book handed to Chaptarr is: "Search again" and Chaptarr's own retries work
-  await api(conf, 'PUT', '/book/monitor', { bookIds: [bookId], monitored: true }).catch(() => {});
-  return { client: 'chaptarr', ref: bookId };
-}
-
-/** "Search again": Chaptarr searches once more, nothing is removed. */
-export async function chaptarrSearchAgain(bookId) {
-  await api(state.settings.chaptarr, 'POST', '/command', { name: 'BookSearch', bookIds: [Number(bookId)] });
-}
-
-const AUDIO_FILE = /\.(m4b|m4a|mp3|flac|ogg|oga|opus|aac|wma|wav)$/i;
-const fmtLeft = (s) => (/^\d{1,2}:\d{2}:\d{2}$/.test(String(s || '')) ? s : String(s || '').replace(/\.\d+$/, ''));
-
-export async function chaptarrStatus(bookId) {
-  const conf = state.settings.chaptarr;
-  const book = await api(conf, 'GET', `/book/${bookId}`);
-  if (!book) return { state: 'missing' };
-  // Asked directly: the book's statistics lag behind an import
-  const files = (await api(conf, 'GET', `/bookfile?bookId=${bookId}`)) || [];
-  // Only an audio file is the audiobook: the same Chaptarr book can also hold the ebook (#141)
-  const file = files.find((f) => AUDIO_FILE.test(f.path || ''));
-  if (file) return { state: 'done', path: file.path.replace(/\/[^/]+$/, ''), imported: true };
-  const queue = (await api(conf, 'GET', '/queue?pageSize=200&includeUnknownAuthorItems=false')) || {};
-  const q = (queue.records || []).find((x) => x.bookId === Number(bookId));
-  if (q) {
-    const size = Number(q.size) || 0;
-    const left = Number(q.sizeleft) || 0;
-    const problem = (q.statusMessages || []).flatMap((m) => m.messages || []).join(' ') || q.errorMessage || '';
-    if (q.trackedDownloadState === 'importFailed' || q.trackedDownloadStatus === 'error') {
-      return { state: 'downloading', progress: 100, queued: true, message: `Chaptarr: ${problem || q.trackedDownloadState}` };
-    }
-    return {
-      state: 'downloading',
-      progress: size ? Math.round(((size - left) / size) * 1000) / 10 : 0,
-      eta: q.timeleft ? fmtLeft(q.timeleft) : '',
-      paused: /paused/i.test(q.status || ''),
-      queued: /queued|delay|importpending/i.test(`${q.status} ${q.trackedDownloadState}`),
-      message: problem ? `Chaptarr: ${problem}` : '',
-    };
-  }
-  // Not in the queue yet: Chaptarr is still searching (or waits for its next RSS sync)
-  return { state: 'downloading', progress: 0, queued: true, waiting: true };
+export async function chaptarrBookState(bookId, conf = state.settings?.chaptarr) {
+  const c = confOf(conf);
+  const book = await chaptarrFetch(c, `/api/v1/book/${bookId}`, { timeout: 15000 });
+  if (bookHasFile(book)) return { state: 'available', progress: 100, book };
+  const queue = await chaptarrFetch(c, '/api/v1/queue?page=1&pageSize=200', { timeout: 15000 }).catch(() => ({ records: [] }));
+  const item = (queue?.records || []).find((q) => Number(q.bookId) === Number(bookId));
+  if (!item) return { state: 'searching', progress: 0, book };
+  const failed = /fail|error/i.test(`${item.status || ''} ${item.trackedDownloadStatus || ''} ${item.trackedDownloadState || ''}`);
+  if (failed) return { state: 'failed', progress: 0, message: item.errorMessage || item.status, book };
+  const size = Number(item.size) || 0;
+  const left = Number(item.sizeleft) || 0;
+  const progress = size > 0 ? Math.max(0, Math.min(99, Math.round(((size - left) / size) * 100))) : 0;
+  const importing = /import|completed/i.test(`${item.trackedDownloadState || ''} ${item.status || ''}`);
+  return {
+    state: importing ? 'processing' : 'downloading',
+    progress,
+    eta: item.timeleft || '',
+    release: { title: item.title, size, indexer: item.indexer || 'Chaptarr', protocol: item.protocol || '', format: item.quality?.quality?.name || '' },
+    book,
+  };
 }

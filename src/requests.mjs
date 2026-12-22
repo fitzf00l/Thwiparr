@@ -1,913 +1,536 @@
-// Requests: approval, download, import into the library
+// Request lifecycle: approve, download, import into the matching library folder
 import fs from 'node:fs/promises';
 import fss from 'node:fs';
 import path from 'node:path';
-import { absAddTags, absEnabled, absImproveChapters, absItems, absListKnown, absMatch, absScan } from './abs.mjs';
-import { contentLanguage, getBook, region } from './audible.mjs';
-import { findReleases, searchesChaptarr } from './indexers.mjs';
-import { CLIENT_NAMES, clientStatus, removeClientDownload, startClientDownload } from './downloads.mjs';
-import { chaptarrEnabled, chaptarrGrab, chaptarrSearchAgain, sendToChaptarr } from './chaptarr.mjs';
-import { libraryTitle } from './util.mjs';
+import { applyEdition, authorBooks, getBook, seriesBooks } from './catalog.mjs';
+import { chaptarrAvailability, chaptarrBookState, chaptarrEnabled, fulfillInChaptarr } from './chaptarr.mjs';
+import { clientStatus, startClientDownload } from './downloads.mjs';
+import { findReleases } from './indexers.mjs';
 import { currentTemplate, folderParts, libraryPath } from './naming.mjs';
 import { notify } from './notify.mjs';
-import { LIBRARY_DIR, save, state } from './store.mjs';
-import { cleanTitle, firstAuthor, log, logWarn, norm, randomId, realAuthors, uncache, UserError } from './util.mjs';
+import { AUDIOBOOK_DIR, LIBRARY_DIR, libraryRoot, mediaOf, save, state } from './store.mjs';
+import { can } from './auth.mjs';
+import { cleanTitle, firstAuthor, log, logWarn, norm, randomId, safeName, UserError } from './util.mjs';
 
-// States: pending → (approved) searching → downloading → processing → available
-//         declined | not_found | failed
 export const ACTIVE = ['downloading', 'processing'];
-const msg = (code, params = {}) => ({ code, params });
+const EBOOK_EXT = new Set(['.epub', '.azw3', '.azw', '.mobi', '.pdf', '.fb2', '.kepub']);
+const AUDIO_EXT = new Set(['.m4b', '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.aac']);
+const EBOOK_RANK = { '.epub': 5, '.azw3': 4, '.kepub': 4, '.azw': 3, '.mobi': 3, '.fb2': 2, '.pdf': 1 };
+const AUDIO_RANK = { '.m4b': 5, '.m4a': 4, '.mp3': 3, '.flac': 2, '.opus': 2, '.ogg': 1, '.aac': 1 };
+
+const reqMedia = (r) => mediaOf(r?.mediaType || r?.book?.mediaType);
+const sameMedia = (r, bookId, mediaType) => r.bookId === bookId && reqMedia(r) === mediaOf(mediaType);
 
 export function publicRequest(r) {
   const u = state.users.find((x) => x.id === r.requestedBy);
   const a = state.users.find((x) => x.id === r.decidedBy);
   return {
-    id: r.id, asin: r.asin, status: r.status, progress: r.progress || 0, eta: r.eta || '',
-    message: r.message || null, createdAt: r.createdAt, updatedAt: r.updatedAt, stalled: r.status === 'downloading' && !!r.stalled,
-    nextSearch: nextSearchAt(r) ? new Date(nextSearchAt(r)).toISOString() : null, source: r.source || null,
-    release: r.release ? { title: r.release.title, size: r.release.size, indexer: r.release.indexer, protocol: r.release.protocol || 'usenet' } : null,
-    chosen: r.status === 'pending' && r.chosenGuid ? r.chosen || null : null,
-    book: r.book, absId: r.absId || null,
+    id: r.id, bookId: r.bookId, mediaType: reqMedia(r), status: r.status, progress: r.progress || 0, eta: r.eta || '',
+    message: r.message || null, createdAt: r.createdAt, updatedAt: r.updatedAt,
+    stalled: r.status === 'downloading' && !!r.stalled,
+    release: r.release ? { title: r.release.title, size: r.release.size, indexer: r.release.indexer, protocol: r.release.protocol || 'usenet', format: r.release.format || '' } : null,
+    book: r.book,
     requestedBy: u ? { id: u.id, username: u.username } : null,
     decidedBy: a ? { id: a.id, username: a.username } : null,
   };
 }
 
-/**
- * Tells whether a request's book was removed from Audiobookshelf: the request was linked to a library item,
- * Audiobookshelf has answered with its list, and the item is not in it (deleted, or its folder is missing).
- * An Audiobookshelf that is down, or an import not scanned yet (no absId), is not "removed" (#124).
- */
-function removedCheck(items) {
-  if (!absListKnown()) return () => false;
-  const ids = new Set(items.map((i) => i.id));
-  return (req) => req.status === 'available' && !!req.absId && !ids.has(req.absId);
+async function walkLibrary(dir, exts, out = []) {
+  let entries = [];
+  try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return out; }
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) await walkLibrary(p, exts, out);
+    else if (exts.has(path.extname(e.name).toLowerCase())) out.push(p);
+  }
+  return out;
 }
 
-/** Status of a book for the interface: available in the library, or the state of its request. */
-export async function statusResolver({ strict = false } = {}) {
-  const items = await absItems({ strict });
-  const byAsin = new Map(items.filter((i) => i.asin).map((i) => [i.asin, i]));
-  // Title fallback only for library items without ASIN and only with a matching author - a title-only
-  // comparison matches every book with the same title. Items with an ASIN match by ASIN alone, so a
-  // different edition (other narrator, abridged) does not count as owned.
-  const byTitleAuthor = new Map(items
-    .filter((i) => i.key && i.author && !i.asin)
-    .map((i) => [`${i.key}|${i.author}`, i]));
-  const reqByAsin = new Map(state.requests.map((r) => [r.asin, r]));
-  const removed = removedCheck(items);
-  return (book) => {
-    let abs = byAsin.get(book.asin);
-    if (!abs) {
-      const key = norm(cleanTitle(book.title));
-      for (const name of book.authors || []) {
-        const author = norm(firstAuthor(name));
-        if (author && (abs = byTitleAuthor.get(`${key}|${author}`))) break;
-      }
-    }
-    if (abs) return { state: 'available', absId: abs.id };
-    const req = reqByAsin.get(book.asin);
-    // removed from Audiobookshelf: the book can be requested like any other (#124)
-    if (req && removed(req)) return null;
-    if (req && req.status !== 'declined') return { state: req.status, progress: req.progress || 0, requestId: req.id };
-    return null;
-  };
-}
-
-/**
- * Chaptarr mode: the book is handed to Chaptarr, which searches, downloads and imports it. A release
- * picked by hand goes through Spokarr's own download clients – or, where Spokarr has no indexer of its
- * own, comes from Chaptarr's indexers and is downloaded by Chaptarr as well (#28).
- */
-async function handToChaptarr(req) {
-  const now = new Date().toISOString();
-  if (req.status === 'downloading' && req.download?.client === 'chaptarr') {
-    await chaptarrSearchAgain(req.download.ref);
-    Object.assign(req, { message: msg('chaptarr_waiting'), stalled: false, progressAt: Date.now(), updatedAt: now });
-    return;
-  }
-  let sent;
-  try {
-    sent = await sendToChaptarr(req.book);
-  } catch (e) {
-    if (e.code !== 'chaptarr_no_match') throw e;
-    Object.assign(req, { status: 'not_found', progress: 0, release: null, download: null, eta: '', stalled: false, message: msg('chaptarr_no_match'), updatedAt: now });
-    return;
-  }
-  Object.assign(req, {
-    status: 'downloading', progress: 0, eta: '', stalled: false, misses: 0, lastProgress: 0, progressAt: Date.now(), updatedAt: now,
-    download: { client: 'chaptarr', ref: sent.ref }, message: msg('chaptarr_waiting'), chosenGuid: null,
-    release: { title: `Chaptarr: ${sent.title}`, size: 0, guid: null, indexer: 'Chaptarr', protocol: 'chaptarr' },
-  });
-  log('Handed to Chaptarr', req.book.title, '→', sent.title);
-}
-
-// ---------- Searching again ----------
-// An approved request without a good release stays "not found" and is searched again every few hours
-// (Settings → General). A book that is not released yet waits for its release date.
-const retryHours = () => {
-  const h = Number(state.settings.general.retryHours);
-  return Number.isFinite(h) && h >= 0 ? h : 12;
-};
-/** Release date of an Audible book that is still to come (pre-order), else null */
-export function releaseLater(book) {
-  if (!book || book.manual || !/^\d{4}-\d{2}-\d{2}/.test(book.release || '')) return null;
-  const t = Date.parse(book.release.slice(0, 10) + 'T00:00:00Z');
-  return t > Date.now() ? t : null;
-}
-/** When the next automatic search for this request is due, or null when there is none */
-export function nextSearchAt(req) {
-  const h = retryHours();
-  if (req.status !== 'not_found' || !req.decidedBy || req.message?.code === 'chosen_gone') return null;
-  // A pre-order is searched on its release date even with "search again" off (0): that is what the
-  // request says ("Spokarr searches on …"), and nothing else would ever search it (#94)
-  const later = releaseLater(req.book);
-  if (later) return later;
-  if (req.message?.code === 'not_released') {
-    const searched = Date.parse(req.searchedAt || req.updatedAt || '') || 0;
-    const release = Date.parse(String(req.book?.release || '').slice(0, 10) + 'T00:00:00Z') || 0;
-    // not searched since the release: due now
-    if (searched < release) return searched || Date.now();
-    // searched after the release and still "not released": that search failed (indexer down). Wait like
-    // any other retry instead of every round – with search again off, every 12 hours
-    return searched + (h || 12) * 3600e3;
-  }
-  if (!h) return null;
-  const base = Date.parse(req.searchedAt || req.updatedAt || '') || Date.now();
-  return base + h * 3600e3;
-}
-let lastRetry = 0;
-async function retrySearches() {
-  if (Date.now() - lastRetry < 5 * 60e3) return;
-  lastRetry = Date.now();
-  // a few per round, so a long list does not keep the indexers busy
-  const due = state.requests.filter((r) => { const t = nextSearchAt(r); return t && t <= Date.now() && !starting.has(r.id); }).slice(0, 5);
-  for (const req of due) {
-    const preorder = req.message?.code === 'not_released';
-    try {
-      await startDownload(req);
-    } catch (e) {
-      req.searchedAt = new Date().toISOString();
-      log('Search again failed:', req.book.title, e.message);
-      continue;
-    }
-    if (req.status === 'downloading') {
-      log('Found on a later search:', req.book.title);
-      notify('approved', req);
-    } else if (preorder && req.status === 'not_found' && req.message?.code !== 'not_released') {
-      // approving a pre-order holds back "not found" until it is out; this was its first search since
-      // the release, so the requester hears about it now – once, later rounds no longer start as a pre-order
-      notify('failed', req, { reasonKey: 'not_found' });
-    }
-  }
-  if (due.length) await save.requests();
-  // Audible moves pre-order dates: checked once a day after the searches (Audible being slow holds up
-  // nothing), so a book that came out early is due in the next round
-  const preorders = state.requests.filter((r) => r.status === 'not_found' && r.message?.code === 'not_released'
-    && Date.now() - (Date.parse(r.releaseCheckedAt || '') || 0) > 24 * 3600e3).slice(0, 10);
-  for (const r of preorders) await refreshRelease(r);
-  if (preorders.length) await save.requests();
-}
-
-// A request whose search or hand-off to the client failed. It has to stay requestable: without a status
-// it would be "already requested" forever, and "downloading" with nothing in a client is never polled.
-const stranded = (req) => !req.status || (req.status === 'downloading' && !req.download);
-function markFailed(req, error) {
-  Object.assign(req, { status: 'failed', progress: 0, download: null, eta: '', stalled: false,
-    message: msg('download_failed', { error }), updatedAt: new Date().toISOString() });
-}
-
-// Requests whose search is running right now. The background retry, a second click on approve, or a
-// person requesting the book again could otherwise overlap, and both searches sent a download: the
-// request followed only the second, the first was never imported (#82).
-const starting = new Set();
-async function startDownload(req, guid) {
-  // before the try: a refused second start must not mark the running one as failed
-  if (starting.has(req.id)) throw new UserError('already_requested', {}, 409);
-  starting.add(req.id);
-  try {
-    await searchAndStart(req, guid);
-    // Deleted while the search ran (it can take a minute): nothing would follow this download, it would
-    // never be imported nor removed, and requesting the book again would download it a second time
-    if (!state.requests.includes(req)) {
-      if (req.download) await removeClientDownload(req.download).catch((e) => log('Removing download of a deleted request failed:', e.message));
-      throw new UserError('not_found', {}, 404);
-    }
-  } catch (e) {
-    if (stranded(req)) {
-      markFailed(req, e.message);
-      await save.requests();
-    }
-    throw e;
-  } finally {
-    starting.delete(req.id);
-  }
-}
-
-/**
- * The book is stored with the request, and with it the release date Audible had then. Pre-order dates
- * move, so before waiting for one, Audible's current date is taken over. A failed lookup keeps the old one.
- */
-async function refreshRelease(req) {
-  req.releaseCheckedAt = new Date().toISOString();
-  if (!req.book || req.book.manual || !req.asin) return;
-  try {
-    const b = await getBook(req.asin);
-    if (b?.release && b.release !== req.book.release) req.book = { ...req.book, release: b.release };
-  } catch { /* Audible unreachable or the book gone from the store: keep the stored date */ }
-  const later = releaseLater(req.book);
-  if (later && req.message?.code === 'not_released') req.message = msg('not_released', { date: new Date(later).toISOString().slice(0, 10) });
-}
-
-async function searchAndStart(req, guid) {
-  guid = guid || req.chosenGuid || null;
-  req.searchedAt = new Date().toISOString();
-  // A pre-order has no release yet: wait for the release date instead of searching
-  let later = !guid && releaseLater(req.book);
-  if (later) {
-    await refreshRelease(req);
-    later = releaseLater(req.book);
-  }
-  if (later) {
-    Object.assign(req, { status: 'not_found', progress: 0, release: null, download: null, eta: '', stalled: false, updatedAt: new Date().toISOString(),
-      message: msg('not_released', { date: new Date(later).toISOString().slice(0, 10) }) });
-    return;
-  }
-  if (chaptarrEnabled() && !guid) return handToChaptarr(req);
-  // A finished download whose import failed (no permission, disk full) is still in its client: import it
-  // from there. Adding the same release again only works where the client hands back the torrent it
-  // already has (Transmission, Deluge) – qBittorrent drops the duplicate (a magnet gets 409), the new tag
-  // never shows up and Retry ended in "not found in download client" every time (#239).
-  if (req.status === 'failed' && req.message?.code === 'import_failed' && req.download && (!guid || guid === req.release?.guid)) {
-    const st = await clientStatus(req.download).catch(() => null);
-    if (st?.state === 'done') {
-      Object.assign(req, { status: 'downloading', message: null, stalled: false, misses: 0, progressAt: Date.now(), updatedAt: new Date().toISOString() });
-      log('Importing again from the download client:', req.book.title);
-      return;
-    }
-  }
-  const releases = await findReleases(req.book, req.searchTerm);
-  const rel = guid ? releases.find((r) => r.guid === guid) : releases.find((r) => r.ok);
-  const running = req.status === 'downloading' && req.download;
-  // "Search again" on a stalled download has to try another release: sending the one that stalled again
-  // only deletes what it already has and starts it over from 0 %
-  if (running && !guid && rel && rel.guid === req.release?.guid) {
-    const other = releases.find((r) => r.ok && r.guid !== rel.guid);
-    if (!other) { req.message = msg('no_other_release'); return; }
-    return searchAndStart(req, other.guid);
-  }
-  if (!rel) {
-    // a running (e.g. stalled) download is kept when there is nothing better
-    if (running) { req.message = releases.length ? msg('no_safe_match', { count: releases.length }) : msg('nothing_found'); return; }
-    Object.assign(req, { progress: 0, release: null, nzo: null, download: null, eta: '', stalled: false, updatedAt: new Date().toISOString() });
-    req.status = 'not_found';
-    req.message = guid ? msg('chosen_gone') : releases.length ? msg('no_safe_match', { count: releases.length }) : msg('nothing_found');
-    // the release picked with the request is gone: Retry searches normally instead of asking for it forever (#120)
-    if (guid && guid === req.chosenGuid) req.chosenGuid = null;
-    logWarn('No release:', req.book.title, releases.length ? `– ${releases.length} results, none a safe match` : '– nothing found on the indexers');
-    return;
-  }
-  // replacing a stalled, running or failed download: remove the old one from its client first. A failed
-  // torrent left in Transmission or Deluge was handed back as the "duplicate" of the same release, so
-  // Retry took over the broken torrent and failed again at once (#90). A finished download whose
-  // import failed stays: adding it again picks it up and imports it once more, without a new download.
-  const broken = req.status === 'failed' && req.download && req.message?.code === 'download_failed';
-  if (running || broken) await removeClientDownload(req.download).catch((e) => log('Removing old download failed:', e.message));
-  const before = req.message;
-  Object.assign(req, { progress: 0, message: null, release: null, nzo: null, download: null, misses: 0, eta: '', stalled: false, lastProgress: 0, progressAt: Date.now(), updatedAt: new Date().toISOString() });
-  try {
-    // a release from Chaptarr's indexers is downloaded and imported by Chaptarr (#28)
-    req.download = rel.via === 'chaptarr' ? await chaptarrGrab(rel) : await startClientDownload(req, rel);
-  } catch (e) {
-    // a pre-order whose release could not be handed to the download client (client down) keeps its
-    // "not released" mark: without it nextSearchAt() has nothing to go on and, with search again off,
-    // the book is never searched again
-    if (before?.code === 'not_released') req.message = before;
-    throw e;
-  }
-  req.release = { title: rel.title, size: rel.size, guid: rel.guid, indexer: rel.indexer, protocol: rel.protocol || 'usenet' };
-  req.status = 'downloading';
-  // the pick is used once – "search again" on a stalled download must be free to choose another one
-  req.chosenGuid = null;
-  log('Downloading', req.book.title, '→', rel.title);
-}
-
-// ---------- Manual requests (books that are not, or no longer, in the Audible catalog) ----------
-// They get an id in the shape of an ASIN, starting with "M" – real ASINs start with a digit (ISBN) or
-// "B" – so book page, approval, release list and notifications work the same way.
-export const isManualId = (id) => /^M[A-Z0-9]{9}$/.test(String(id || ''));
-// the same list as the form in public/pages/manual.js: Turkish was offered there but fell back to the
-// content language here, so its releases were all "wrong language" (#80)
-const LANGS = ['english', 'german', 'french', 'italian', 'spanish', 'japanese', 'dutch', 'turkish'];
-
-/** The book behind an id: from Audible, or the stored manual entry. */
-export async function bookFor(asin) {
-  if (!isManualId(asin)) {
-    return getBook(asin).catch((e) => {
-      // Gone from the store (delisted, or not sold in a newly chosen region): a request still has the
-      // whole book, so its page and release list keep working (#131).
-      const stored = e.code === 'book_not_found' && state.requests.find((x) => x.asin === asin && x.book?.title)?.book;
-      if (stored) return stored;
-      throw e;
-    });
-  }
-  const r = state.requests.find((x) => x.asin === asin && x.book?.manual);
-  if (!r) throw new UserError('book_not_found', {}, 404);
-  return r.book;
-}
-
-function manualBook(input) {
-  const clean = (v, max) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, max);
-  const title = clean(input.title, 200);
-  const author = clean(input.author, 120);
-  const narrator = clean(input.narrator, 120);
-  if (!title) throw new UserError('manual_no_title');
-  if (!author) throw new UserError('manual_no_author');
-  const year = /^\d{4}$/.test(String(input.year || '').trim()) ? String(input.year).trim() : '';
+function itemFromPath(root, p, mediaType) {
+  const rel = path.relative(root, p);
+  const parts = rel.split(path.sep);
+  const fileTitle = path.basename(p, path.extname(p));
+  const author = parts.length >= 2 ? parts[0] : '';
+  const title = mediaType === 'audiobook' && parts.length >= 3 ? parts[1] : fileTitle;
   return {
-    asin: 'M' + randomId(5).toUpperCase().slice(0, 9).padEnd(9, '0'), manual: true,
-    title, subtitle: '', authors: [author], narrators: narrator ? [narrator] : [],
-    requireNarrator: !!narrator && input.requireNarrator !== false,
-    drama: input.kind === 'drama',
-    minutes: 0, abridged: input.abridged === true, release: year ? `${year}-01-01` : '', series: [],
-    cover: '', coverSmall: '', language: LANGS.includes(input.language) ? input.language : contentLanguage(),
-    publisher: '', summary: clean(input.note, 500), genres: [], rating: null,
+    path: p,
+    key: norm(cleanTitle(String(title).replace(/\s*\(\d{4}\)\s*$/, ''))),
+    author: norm(firstAuthor(author)),
+    title,
+    authorName: author,
+    mediaType,
   };
 }
 
-/** Step 1 of a manual request: search the indexers, nothing is requested or downloaded yet. */
-export async function searchManual(user, input = {}) {
-  if (!user.permissions.request && user.role !== 'admin') throw new UserError('forbidden', {}, 403);
-  const book = manualBook(input);
-  needsOwnIndexer(user);
-  return (await findReleases(book)).map(({ link, ...r }) => r);
-}
-
-/**
- * Searching Chaptarr's indexers adds the book and its author to Chaptarr. That is for those whose
- * requests go through without approval; anyone else gets what they got before Chaptarr was searched (#28).
- */
-function needsOwnIndexer(user) {
-  if (searchesChaptarr() && user.role !== 'admin' && !user.permissions.autoApprove) throw new UserError('indexer_not_configured');
-}
-
-/**
- * Step 2: request with the release the person picked. With auto-approve that release is downloaded
- * right away; otherwise the request waits for approval and approving downloads exactly that release.
- */
-export async function createManualRequest(user, input = {}) {
-  if (!user.permissions.request && user.role !== 'admin') throw new UserError('forbidden', {}, 403);
-  const book = manualBook(input);
-  const key = (b) => [b.title, b.authors[0], b.narrators[0] || '', b.abridged, !!b.drama].map((x) => norm(String(x))).join('|');
-  const same = state.requests.find((r) => r.book?.manual && key(r.book) === key(book));
-  if (same && !['declined', 'not_found', 'failed'].includes(same.status)) throw new UserError('already_requested', {}, 409);
-  if (same) Object.assign(book, { asin: same.asin });
-  const guid = input.guid ? String(input.guid) : null;
-  // Waiting for approval: remember which release was picked, so the admin sees what they approve
-  let chosen = null;
-  const auto = user.role === 'admin' || user.permissions.autoApprove;
-  if (guid && !auto) {
-    needsOwnIndexer(user);
-    const rel = (await findReleases(book)).find((r) => r.guid === guid);
-    if (!rel) throw new UserError('chosen_gone', {}, 409);
-    chosen = { title: rel.title, size: rel.size, indexer: rel.indexer, protocol: rel.protocol || 'usenet' };
-  }
-  const req = await submitRequest(user, book.asin, book, guid);
-  if (chosen && req.status === 'pending') { req.chosen = chosen; await save.requests(); }
-  return req;
-}
-
-/** New request by a user. Users without auto-approve create a pending request. */
-export async function createRequest(user, asin) {
-  if (!user.permissions.request && user.role !== 'admin') throw new UserError('forbidden', {}, 403);
-  return submitRequest(user, asin, await bookFor(asin));
-}
-
-async function submitRequest(user, asin, book, guid = null) {
-  let req = state.requests.find((r) => r.asin === asin);
-  // A book that was removed from Audiobookshelf can be requested again, by a person: follows and reading
-  // lists leave it alone (autoRequest), the copy may have been deleted on purpose (#124)
-  const gone = !!req && req.status === 'available' && !!req.absId && removedCheck(await absItems())(req);
-  if (req && !gone && !['declined', 'not_found', 'failed'].includes(req.status)) throw new UserError('already_requested', {}, 409);
-  if (gone) for (const k of ['absId', 'path', 'download', 'linkScanned', 'linkRetryAt']) delete req[k];
-  // An approved pre-order that is only waiting for its release date is not over: asking again would hand
-  // it to someone else and drop the approval (#133). A "not found" request that is merely searched again
-  // now and then can still be requested again – the book page offers that.
-  if (req && req.status === 'not_found' && req.decidedBy && (releaseLater(req.book) || req.message?.code === 'not_released')) throw new UserError('already_requested', {}, 409);
-  const now = new Date().toISOString();
-  if (req) delete req.source;
-  if (!req) {
-    req = { id: randomId(5), asin, createdAt: now };
-    state.requests.unshift(req);
-  }
-  // asking again for a declined, not found or failed book is a new request: today's date, nothing left over
-  // from the old one (it was listed as months old and sorted far down under "newest first") (#122)
-  Object.assign(req, { book, manual: !!book.manual, requestedBy: user.id, decidedBy: null, createdAt: now, updatedAt: now, message: null, release: null, chosenGuid: guid,
-    chosen: null, progress: 0, stalled: false, eta: '' });
-  const auto = user.role === 'admin' || user.permissions.autoApprove;
-  if (auto) {
-    req.decidedBy = user.id;
-    await startDownload(req, guid);
-    if (req.status === 'not_found' && req.message?.code !== 'not_released') notify('failed', req, { reasonKey: 'not_found' });
-  } else {
-    req.status = 'pending';
-    notify('pending', req);
-  }
-  await save.requests();
-  return req;
-}
-
-/**
- * A request Spokarr makes on its own for a person (followed author or series, reading list). It goes
- * through the person's normal approval and is skipped when the book is already requested or owned.
- */
-export async function autoRequest(user, asin, source) {
-  // a disabled person can no longer sign in, and nothing is requested in their name either (#92)
-  if (!user || user.disabled || (!user.permissions?.request && user.role !== 'admin')) return null;
-  if (state.requests.some((r) => r.asin === asin)) return null;
-  const book = await bookFor(asin);
-  // already in the library – with title and author, so an item without ASIN is recognised too (#63).
-  // An Audiobookshelf that has never answered throws here: the callers try again later instead of
-  // requesting a book that may well be in the library (#285)
-  const owned = (await statusResolver({ strict: true }))(book);
-  if (owned?.state === 'available') return null;
-  const req = await submitRequest(user, asin, book);
-  req.source = source;
-  await save.requests();
-  log(`Requested automatically (${source}):`, book.title, 'for', user.username);
-  return req;
-}
-
-/** Approve a pending request, retry one, or download a hand-picked release. */
-export async function approveRequest(admin, id, guid) {
-  const req = state.requests.find((r) => r.id === id);
-  if (!req) throw new UserError('not_found', {}, 404);
-  if (ACTIVE.includes(req.status) && !guid && !req.stalled) throw new UserError('already_requested', {}, 409);
-  // an import is running: it finishes the request on its own and marks it available, so a release picked
-  // now would be started in the download client and then never followed or imported
-  if (req.status === 'processing') throw new UserError('already_requested', {}, 409);
-  const wasPending = req.status === 'pending';
-  req.decidedBy = admin.id;
-  await startDownload(req, guid);
-  if (req.status === 'downloading' && wasPending) notify('approved', req);
-  if (req.status === 'not_found' && req.message?.code !== 'not_released') notify('failed', req, { reasonKey: 'not_found' });
-  await save.requests();
-  return req;
-}
-/** Hand-picked release for a book that has no request yet (admins / request managers). */
-export async function requestWithRelease(user, asin, guid, term = '') {
-  let req = state.requests.find((r) => r.asin === asin);
-  if (!req) {
-    req = { id: randomId(5), asin, createdAt: new Date().toISOString(), book: await bookFor(asin), requestedBy: user.id };
-    state.requests.unshift(req);
-  }
-  // picked from a search with a term of its own: the release is only found again with that term
-  if (term) req.searchTerm = term;
-  else delete req.searchTerm;
-  return approveRequest(user, req.id, guid);
-}
-export async function declineRequest(admin, id) {
-  const req = state.requests.find((r) => r.id === id);
-  if (!req) throw new UserError('not_found', {}, 404);
-  // Only a request that still waits for a decision: not one another manager has just approved and is
-  // being searched or downloaded (the download would keep running unfollowed) (#143)
-  if (req.status !== 'pending' || starting.has(req.id)) throw new UserError('already_requested', {}, 409);
-  Object.assign(req, { status: 'declined', decidedBy: admin.id, updatedAt: new Date().toISOString() });
-  notify('declined', req);
-  await save.requests();
-  return req;
-}
-
-const JUNK = /\.(par2|nzb|sfv|srr|nfo|url|torrent|exe|lnk)$/i;
-// what an import removes or leaves out: the release's .nfo stays when the settings say so ("Keep .nfo files")
-const JUNK_NO_NFO = /\.(par2|nzb|sfv|srr|url|torrent|exe|lnk)$/i;
-const isJunk = (name) => (state.settings.library?.keepNfo === true ? JUNK_NO_NFO : JUNK).test(name);
-// the files that make a folder a book: audio, ebooks, or the metadata.json every import writes (a book
-// with disc folders has its audio only below); a series folder holds only book folders
-const BOOK_CONTENT = /\.(mp3|m4b|m4a|aac|aax|flac|ogg|oga|opus|wma|wav|mp4|epub|pdf|mobi|azw3?)$/i;
-const isBookFolder = (dir) => { try { return fss.readdirSync(dir).some((f) => f === 'metadata.json' || BOOK_CONTENT.test(f)); } catch { return false; } };
-// files that make up an audiobook folder: audio, cover images, ebooks, cue sheets and metadata
-const BOOK_FILE = /\.(mp3|m4b|m4a|aac|aax|flac|ogg|oga|opus|wma|wav|mp4|jpe?g|png|webp|gif|epub|pdf|mobi|azw3?|cue|json|opf|abs)$/i;
-
-/** Hardlink (same disk, no extra space) or copy – used for torrents, which must keep seeding. */
-async function linkOrCopy(src, dest) {
-  const st = await fs.stat(src);
-  if (st.isDirectory()) {
-    await fs.mkdir(dest, { recursive: true });
-    for (const f of await fs.readdir(src)) await linkOrCopy(path.join(src, f), path.join(dest, f));
-    return;
-  }
-  if (isJunk(path.basename(src))) return;
-  try { await fs.link(src, dest); } catch { await fs.copyFile(src, dest); }
-}
-
-/**
- * Removes the source after copying. On Unraid/NFS files sometimes stay open as
- * .fuse_hidden, so give the handle a few seconds and only warn if it persists.
- */
-async function removeSource(p) {
-  for (let i = 1; i <= 5; i++) {
-    try { await fs.rm(p, { recursive: true, force: true }); return; }
-    catch (e) {
-      if (i === 5) { logWarn('Download source left behind (' + (e && e.code) + '): ' + p); return; }
-      await new Promise((r) => setTimeout(r, 2000 * i));
-    }
-  }
-}
-
-/**
- * Many releases wrap the book in one more folder ("_", "[M4B] Author - Title"). Audiobookshelf would
- * take that inner folder as the item and miss metadata.json and the cover, so its content moves up.
- */
-export async function flattenSingleFolder(dest) {
-  for (let depth = 0; depth < 3; depth++) {
-    // A stray file beside the wrapper (Thumbs.db, desktop.ini, "Downloaded from ….txt") is not part of
-    // the book and must not keep it one folder too deep; only book files and folders count
-    const entries = (await fs.readdir(dest, { withFileTypes: true }))
-      .filter((e) => !JUNK.test(e.name) && !e.name.startsWith('.') && (e.isDirectory() || BOOK_FILE.test(e.name)));
-    if (entries.length !== 1 || !entries[0].isDirectory()) return;
-    // a temporary name first: the inner folder may hold an entry with its own name
-    const inner = path.join(dest, `.spokarr-flatten-${Date.now()}`);
-    await fs.rename(path.join(dest, entries[0].name), inner);
-    for (const f of await fs.readdir(inner)) await fs.rename(path.join(inner, f), path.join(dest, f));
-    await fs.rm(inner, { recursive: true, force: true });
-    log('Flattened folder', entries[0].name);
-  }
-}
-
-async function importDownload(req, storage, keepSource) {
-  const book = req.book;
-  const authors = realAuthors(book.authors);
-  // folder names from the library folder template (default "{author}/{title}"), each within the 255-byte
-  // limit with room for a " (12)" suffix
-  const names = folderParts(currentTemplate(state.settings), book);
-  // With more than two levels, a folder above the book that is a book folder itself gets a suffix: with
-  // "{author}/{series}/{title}", the series "Foundation" would otherwise land inside the standalone book
-  // "Foundation", and Audiobookshelf could take both for one book. Author/Title (the
-  // default) is left as it always was, also for an author folder with a stray audio file in it.
-  const nested = names.length > 2;
-  let dir = LIBRARY_DIR;
-  for (const n of names.slice(0, -1)) {
-    let next = path.join(dir, n);
-    for (let i = 2; fss.existsSync(next) && (!fss.statSync(next).isDirectory() || (nested && isBookFolder(next))); i++) next = path.join(dir, `${n} (${i})`);
-    dir = next;
-  }
-  const title = names[names.length - 1];
-  let dest = libraryPath(LIBRARY_DIR, [path.relative(LIBRARY_DIR, dir), title].filter(Boolean));
-  for (let i = 2; fss.existsSync(dest); i++) dest = path.join(dir, `${title} (${i})`);
-  await fs.mkdir(path.dirname(dest), { recursive: true });
-  if (keepSource) {
-    // a single-file torrent becomes a folder with that file
-    const st = await fs.stat(storage);
-    if (st.isDirectory()) await linkOrCopy(storage, dest);
-    else { await fs.mkdir(dest, { recursive: true }); await linkOrCopy(storage, path.join(dest, path.basename(storage))); }
-  } else {
-    try {
-      // SABnzbd reports a job that unpacks to a single file as that file, not the job folder.
-      // Renaming it to dest would leave a file where the book folder belongs, so it moves into
-      // the folder instead, as in the keepSource and EXDEV paths.
-      if ((await fs.stat(storage)).isDirectory()) await fs.rename(storage, dest);
-      else {
-        await fs.mkdir(dest, { recursive: true });
-        await fs.rename(storage, path.join(dest, path.basename(storage)));
-        // the job folder is empty now; rmdir only removes it if nothing else is left
-        await fs.rmdir(path.dirname(storage)).catch(() => {});
-      }
-    } catch (e) {
-      // Downloads and library are two separate NFS exports, so rename() fails
-      // with EXDEV. Copy the content and remove the source afterwards.
-      if (!e || e.code !== 'EXDEV') throw e;
-      const st = await fs.stat(storage);
-      if (st.isDirectory()) await linkOrCopy(storage, dest);
-      else { await fs.mkdir(dest, { recursive: true }); await linkOrCopy(storage, path.join(dest, path.basename(storage))); }
-      await removeSource(storage);
-      // a job that unpacked to a single file leaves its folder empty, as on the rename path above
-      if (!st.isDirectory()) await fs.rmdir(path.dirname(storage)).catch(() => {});
-    }
-  }
-  await flattenSingleFolder(dest);
-  // after flattening: a release wrapped in one folder has its .par2/.sfv/.nfo inside that folder (#65)
-  if (!keepSource) {
-    for (const f of await fs.readdir(dest)) {
-      if (isJunk(f)) await fs.rm(path.join(dest, f), { force: true });
-    }
-  }
-  // Audiobookshelf metadata file, read on scan
-  const meta = {
-    title: libraryTitle(book.title), subtitle: book.subtitle || null, authors, narrators: book.narrators,
-    series: book.series.map((s) => (s.seq ? `${s.title} #${s.seq}` : s.title)), genres: book.genres,
-    publishedYear: (book.release || '').slice(0, 4) || null, publisher: book.publisher || null,
-    description: book.summary || null, asin: book.manual ? null : book.asin, language: book.language || null,
-    abridged: book.abridged, explicit: false, tags: [], chapters: [],
+let libraryCache = { at: 0, ebook: [], audiobook: [] };
+async function libraryItems() {
+  if (Date.now() - libraryCache.at < 30e3) return libraryCache;
+  const ebookFiles = await walkLibrary(LIBRARY_DIR, EBOOK_EXT);
+  const audioFiles = await walkLibrary(AUDIOBOOK_DIR, AUDIO_EXT);
+  libraryCache = {
+    at: Date.now(),
+    ebook: ebookFiles.map((p) => itemFromPath(LIBRARY_DIR, p, 'ebook')),
+    audiobook: audioFiles.map((p) => itemFromPath(AUDIOBOOK_DIR, p, 'audiobook')),
   };
-  // The files are in the library now. Remember where, so a restart during the steps below (metadata,
-  // the cover download) does not import them once more: the moved source is gone (import fails), a
-  // torrent would be linked a second time into "Title (2)" (#145)
-  req.path = dest;
-  await save.requests();
-  // A torrent's own metadata.json is a hardlink to the seeding file: writing into it would change the
-  // torrent's data on disk (bad pieces, a recheck finds it incomplete). A new file is written instead (#96)
-  await fs.rm(path.join(dest, 'metadata.json'), { force: true });
-  await fs.writeFile(path.join(dest, 'metadata.json'), JSON.stringify(meta, null, 2));
-  if (book.cover && !fss.existsSync(path.join(dest, 'cover.jpg'))) {
-    try {
-      const r = await fetch(book.cover, { signal: AbortSignal.timeout(20000) });
-      if (r.ok) await fs.writeFile(path.join(dest, 'cover.jpg'), Buffer.from(await r.arrayBuffer()));
-    } catch { /* cover is optional */ }
-  }
-  req.path = dest;
-  log('Imported', dest);
+  return libraryCache;
 }
 
-/**
- * Whether a link that began at `dir` still belongs to the request. Linking runs beside poll() and the
- * API (#287): a request deleted meanwhile is left alone, and one downloaded again ("Title (2)") is linked
- * by the run for its new import – this one would find the old item and keep the new one unlinked.
- */
-const linkCurrent = (req, dir) => req.status === 'available' && req.path === dir && state.requests.includes(req);
-
-async function linkInAbs(req, tries = 24, { scan = true } = {}) {
-  if (!absEnabled()) return true;
-  const dir = req.path;
-  if (scan) await absScan();
-  const absPath = path.join(state.settings.abs.libraryMount || LIBRARY_DIR, path.relative(LIBRARY_DIR, dir));
-  for (let i = 0; i < tries; i++) {
-    await new Promise((r) => setTimeout(r, 5000));
-    if (!linkCurrent(req, dir)) return false;
-    uncache('abs:items');
-    // a list from after the scan, not the last one kept for page views (#285)
-    const items = await absItems({ fresh: true });
-    if (!linkCurrent(req, dir)) return false;
-    // Chaptarr's folder names can differ in detail from what Spokarr expects: fall back to the last two
-    // parts of the path (Author/Title). Only for Chaptarr: Spokarr knows the exact folder of its own
-    // imports, and before ABS has scanned it, another folder with the same Author/Title (an older
-    // edition, another library folder) was taken and its metadata overwritten by the match (#98)
-    const tail = req.download?.client === 'chaptarr' ? req.path.split('/').filter(Boolean).slice(-2).join('/') : '';
-    const item = items.find((x) => x.path === absPath) || (tail.includes('/') ? items.find((x) => String(x.path || '').endsWith('/' + tail)) : null);
-    if (item) {
-      req.absId = item.id;
-      // A manual book is exactly the edition that is no longer on Audible: matching it would overwrite
-      // narrator and runtime with the current edition, so its own metadata.json stays authoritative.
-      if (!req.book?.manual) await absMatch(item.id, req.asin, region().abs).catch(() => false);
-      if (!linkCurrent(req, dir)) return false;
-      const chapters = await absImproveChapters(item.id, req.book?.manual ? null : req.asin, state.settings.general.region).catch((e) => `error ${e.message}`);
-      if (chapters !== 'kept') (String(chapters).startsWith('error') ? logWarn : log)('Chapters', req.book.title, '→', chapters);
-      if (!linkCurrent(req, dir)) return false;
-      const u = state.users.find((x) => x.id === req.requestedBy);
-      if (u && state.settings.general.tagRequester) {
-        await absAddTags(item.id, [`Requested by ${u.username}`]).catch((e) => log('Tagging failed:', e.message));
-      }
-      uncache('abs:items');
+function inLibrary(items, book) {
+  const key = norm(cleanTitle(book.title));
+  for (const name of book.authors || []) {
+    const author = norm(firstAuthor(name));
+    if (items.some((i) => (i.key === key || i.key.includes(key) || key.includes(i.key)) && (!author || !i.author || i.author === author))) {
       return true;
     }
   }
-  return false;
+  return !(book.authors || []).length && items.some((i) => i.key === key);
 }
 
-/**
- * Linking a book in Audiobookshelf waits for its scan: up to 24 × 5 s after an import, 10 s for each
- * retry. Inside poll() that held up the progress, imports and failure checks of every other download
- * for minutes, so it runs here in the background, one book at a time (#287). A book that a restart
- * cuts off is "available" with "not scanned yet" on disk, so retryUnlinked() picks it up again.
- */
-const freshLinks = new Set();
-let linkRun = null;
-async function linkBooks() {
-  for (;;) {
-    // as before in poll(): earlier books first, a fresh import that is not found yet is retried on the next run
-    await retryUnlinked();
-    for (const id of freshLinks) {
-      freshLinks.delete(id);
-      const req = state.requests.find((r) => r.id === id);
-      // downloaded again or removed in the meantime
-      if (!req || req.status !== 'available' || req.absId || !req.path) continue;
-      const dir = req.path;
+function requestStatus(bookId, mediaType) {
+  const req = state.requests.find((r) => sameMedia(r, bookId, mediaType) && r.status !== 'declined');
+  if (!req) return null;
+  return { state: req.status, progress: req.progress || 0, requestId: req.id };
+}
+
+export async function statusResolver() {
+  const items = await libraryItems();
+  return (book) => {
+    const ebook = inLibrary(items.ebook, book) ? { state: 'available' } : requestStatus(book.id, 'ebook');
+    const audiobook = inLibrary(items.audiobook, book) ? { state: 'available' } : requestStatus(book.id, 'audiobook');
+    const stateName = ebook?.state === 'available' || audiobook?.state === 'available'
+      ? 'available'
+      : ebook?.state || audiobook?.state || null;
+    if (!stateName && !ebook && !audiobook) return null;
+    return {
+      state: stateName,
+      progress: ebook?.progress || audiobook?.progress || 0,
+      requestId: ebook?.requestId || audiobook?.requestId,
+      ebook,
+      audiobook,
+    };
+  };
+}
+
+export async function bookFor(id) {
+  return getBook(id);
+}
+
+function touch(r, patch) {
+  Object.assign(r, patch, { updatedAt: new Date().toISOString() });
+}
+
+const mediaList = (v) => (String(v || '').toLowerCase() === 'both' ? ['ebook', 'audiobook'] : [mediaOf(v)]);
+
+let grabChain = Promise.resolve();
+function enqueueGrab(req) {
+  grabChain = grabChain.then(() => grab(req)).catch((e) => fail(req, e));
+}
+
+async function createRequestForBook(user, book, mediaType, { quiet = false, queued = false } = {}) {
+  const media = mediaOf(mediaType);
+  const full = { ...book, mediaType: media };
+  const st = await statusResolver();
+  const existing = st(full);
+  const remote = chaptarrEnabled() ? await chaptarrAvailability(full) : null;
+  if (existing?.[media]?.state === 'available' || remote?.[media]) throw new UserError('already_available');
+  if (state.requests.some((r) => sameMedia(r, full.id, media) && !['declined', 'failed'].includes(r.status))) throw new UserError('already_requested');
+  const req = {
+    id: randomId(5), bookId: full.id, book: full, editionId: full.editionId || '', mediaType: media,
+    status: can(user, 'autoApprove') ? 'searching' : 'pending',
+    requestedBy: user.id, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  };
+  state.requests.push(req);
+  await save.requests();
+  const kind = media === 'audiobook' ? 'audiobook' : 'ebook';
+  if (!quiet && req.status === 'pending') await notify('pending', { title: full.title, body: `${user.username} requested the ${kind} of ${full.title}`, cover: full.cover });
+  if (req.status === 'searching') {
+    if (queued) enqueueGrab(req);
+    else queueMicrotask(() => grab(req).catch((e) => fail(req, e)));
+  }
+  return req;
+}
+
+export async function createRequest(user, bookId, editionId, mediaType = 'ebook') {
+  if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
+  const book = applyEdition(await bookFor(bookId), editionId);
+  return createRequestForBook(user, book, mediaType);
+}
+
+export async function createBulkRequests(user, books, mediaType = 'ebook') {
+  if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
+  const created = [];
+  const skipped = [];
+  for (const book of books || []) {
+    for (const media of mediaList(mediaType)) {
       try {
-        if (await linkInAbs(req) && linkCurrent(req, dir)) {
-          req.message = null;
-          await save.requests();
-        }
-      } catch (e) { log('ABS link failed:', req.book?.title, e.message); }
-      // as before: the notice comes once the link was tried, so the book can be found in Audiobookshelf.
-      // Kept in memory only: a restart before this point loses it (#287). None for a deleted request, and
-      // a copy downloaded again is announced by the run for its own import
-      if (linkCurrent(req, dir)) notify('available', req);
-    }
-    if (!freshLinks.size) return;
-  }
-}
-/** The running link job, for tests: resolves once every queued book had its turn. */
-export const linking = () => linkRun || Promise.resolve();
-
-/**
- * A book Audiobookshelf had not scanned within two minutes is looked for again every 10 minutes for a
- * day, so the ABS match, the chapters and the "Requested by" tag still happen after a slow scan.
- */
-async function retryUnlinked() {
-  const now = Date.now();
-  for (const req of state.requests) {
-    if (req.status !== 'available' || req.absId || !req.path || req.message?.code !== 'not_scanned_yet') continue;
-    if (freshLinks.has(req.id)) continue; // its first link after the import is still queued
-    const since = Date.parse(req.updatedAt || '') || now;
-    if (now - since > 24 * 3600e3) continue;
-    if (req.linkRetryAt && now - req.linkRetryAt < 10 * 60e3) continue;
-    req.linkRetryAt = now;
-    try {
-      // One library scan on the first retry: the import's own scan may have failed while Audiobookshelf was
-      // restarting (#61), and without a folder watcher nothing else would find the book. After that only
-      // the item list is read again – a full scan every 10 minutes for a day was a heavy load on
-      // large libraries for a book whose path never matches (#67)
-      const scan = !req.linkScanned;
-      req.linkScanned = true;
-      if (await linkInAbs(req, 2, { scan })) {
-        req.message = null;
-        delete req.linkRetryAt;
-        delete req.linkScanned;
-        log('Linked in Audiobookshelf after a later scan:', req.book.title);
-        await save.requests();
+        created.push(await createRequestForBook(user, book, media, { quiet: true, queued: true }));
+      } catch (e) {
+        if (e.code === 'already_available' || e.code === 'already_requested') skipped.push({ bookId: book.id, mediaType: media, reason: e.code });
+        else throw e;
       }
-    } catch (e) { log('ABS link retry failed:', req.book.title, e.message); }
-  }
-}
-
-/**
- * Requests that a restart cut off mid-way, or that older versions left stranded. "processing" is only
- * ever set within one poll, so on the first poll after a start it means the import was interrupted.
- * Returns whether anything changed.
- */
-export function recoverInterrupted() {
-  let changed = false;
-  const now = new Date().toISOString();
-  for (const req of state.requests) {
-    if (req.status === 'processing') {
-      changed = true;
-      // imported already: retryUnlinked() links it in Audiobookshelf
-      if (req.path) Object.assign(req, { status: 'available', message: msg('not_scanned_yet'), updatedAt: now });
-      // otherwise ask the client again; a finished download is imported once more
-      else if (req.download) Object.assign(req, { status: 'downloading', message: null, updatedAt: now });
-      else markFailed(req, 'interrupted by a restart');
-      log('Interrupted import picked up again:', req.book?.title, '→', req.status);
-    } else if (stranded(req)) {
-      changed = true;
-      markFailed(req, req.status ? 'no download in the client' : 'the request could not be started');
-      log('Stranded request marked as failed:', req.book?.title);
-    }
-    // linkInAbs() sets absId as soon as Audiobookshelf lists the item, then matches, fixes the chapters and
-    // tags it. A restart in between left absId saved with "not scanned yet", and retryUnlinked() skips a
-    // request with absId: the match and tag never came. Without it the link is done again (#291)
-    if (req.status === 'available' && req.absId && req.path && req.message?.code === 'not_scanned_yet') {
-      changed = true;
-      delete req.absId;
-      log('Interrupted Audiobookshelf link picked up again:', req.book?.title);
     }
   }
-  return changed;
+  if (created.length) {
+    const pending = created.filter((r) => r.status === 'pending').length;
+    await notify(pending ? 'pending' : 'approved', {
+      title: created[0].book.title,
+      body: `${user.username} requested ${created.length} book${created.length === 1 ? '' : 's'}`,
+      cover: created[0].book.cover,
+    });
+  }
+  return { created: created.length, skipped: skipped.length, requests: created.map(publicRequest) };
 }
 
-// the client did not answer at all (not: answered with an error such as a bad API key)
-const unreachable = (e) => /_unreachable$/.test(e?.code || '') || e?.name === 'TimeoutError' || e?.name === 'AbortError'
-  || (e instanceof TypeError && /fetch failed/i.test(e.message));
+export async function requestAuthorBooks(user, authorId, mediaType = 'ebook') {
+  const books = await authorBooks(authorId, { limit: 200 });
+  if (!books.length) throw new UserError('invalid_author');
+  return createBulkRequests(user, books, mediaType);
+}
 
-// when poll() last looked at each running download (in memory: a restart counts as a gap)
-const lastLook = new Map();
-// the progress of each download as last written to requests.json
-const savedProgress = new Map();
-/** For tests: the requests whose saved progress is remembered. */
-export const savedProgressIds = () => [...savedProgress.keys()];
-// what of a download is worth a write of requests.json; progress, eta and the stall clock are not (#288)
-const persisted = (r) => JSON.stringify([r.status, r.message, r.path, r.absId, r.stalled, r.download, r.linkRetryAt]);
-let recovered = false;
-let polling = false;
-let retryRun = null;
-export async function poll() {
-  if (polling) return;
-  polling = true;
-  // requests.json is 4 MB with 2,000 requests: rewritten every 15 s while anything downloads, it wore
-  // out SD cards and SSDs. Written only when something worth keeping changed (#288)
-  let dirty = false;
+export async function requestSeriesBooks(user, seriesId, mediaType = 'ebook') {
+  const books = await seriesBooks(seriesId, { limit: 80 });
+  if (!books.length) throw new UserError('invalid_series');
+  return createBulkRequests(user, books, mediaType);
+}
+
+export function publicWatch(w) {
+  const u = state.users.find((x) => x.id === w.requestedBy);
+  return {
+    id: w.id, authorId: w.authorId, authorName: w.authorName, mediaTypes: w.mediaTypes || ['ebook'],
+    createdAt: w.createdAt, lastCheck: w.lastCheck || null, knownCount: (w.knownBookIds || []).length,
+    requestedBy: u ? { id: u.id, username: u.username } : null,
+  };
+}
+
+export async function watchAuthor(user, author, mediaType = 'ebook') {
+  if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
+  const mediaTypes = mediaList(mediaType);
+  const existing = state.watches.find((w) => w.authorId === author.foreignId && w.requestedBy === user.id);
+  const books = await authorBooks(author.foreignId, { limit: 200 });
+  if (existing) {
+    existing.mediaTypes = mediaTypes;
+    existing.authorName = author.name;
+    existing.knownBookIds = [...new Set([...(existing.knownBookIds || []), ...books.map((b) => b.id)])];
+    existing.updatedAt = new Date().toISOString();
+    await save.watches();
+    return publicWatch(existing);
+  }
+  const watch = {
+    id: randomId(5), authorId: author.foreignId, authorName: author.name, mediaTypes,
+    requestedBy: user.id, createdAt: new Date().toISOString(), knownBookIds: books.map((b) => b.id), lastCheck: Date.now(),
+  };
+  state.watches.push(watch);
+  await save.watches();
+  return publicWatch(watch);
+}
+
+export async function unwatchAuthor(user, id) {
+  const watch = state.watches.find((w) => w.id === id || w.authorId === id);
+  if (!watch) throw new UserError('not_found', {}, 404);
+  if (watch.requestedBy !== user.id && user.role !== 'admin') throw new UserError('forbidden', {}, 403);
+  state.watches = state.watches.filter((w) => w.id !== watch.id);
+  await save.watches();
+  return { ok: true };
+}
+
+let watching = false;
+export async function pollWatches() {
+  if (watching) return;
+  watching = true;
   try {
-    for (const req of state.requests) {
-      // requests from 0.2.x only knew SABnzbd
-      if (req.status === 'downloading' && req.nzo && !req.download) { req.download = { client: 'sab', ref: req.nzo }; dirty = true; }
-    }
-    if (!recovered) {
-      recovered = true;
-      if (recoverInterrupted()) await save.requests();
-    }
-    linkRun ??= linkBooks().catch((e) => log('ABS link failed:', e.message)).finally(() => { linkRun = null; });
-    // in the background: one slow or unreachable indexer (30-45 s per query, up to 5 searches) held up
-    // the status of every download for minutes, so finished downloads waited to be imported (#84)
-    retryRun ??= retrySearches().catch((e) => log('Search again failed:', e.message)).finally(() => { retryRun = null; });
-    const active = state.requests.filter((r) => r.status === 'downloading' && r.download);
-    // a download that left `active` was compared at the end of the poll where it finished (or deleted):
-    // its entry goes now, before the early return below, so finished and deleted requests do not pile up
-    for (const id of savedProgress.keys()) if (!active.some((r) => r.id === id)) savedProgress.delete(id);
-    for (const req of active) if (!savedProgress.has(req.id)) savedProgress.set(req.id, req.progress || 0);
-    const before = new Map(active.map((r) => [r.id, persisted(r)]));
-    if (!active.length) return;
-    // a client that is off or drops packets cost its full timeout (SABnzbd 15 s) once per download, one
-    // after another: 150 downloads held up the poll – and every other client's finished downloads – for
-    // over half an hour. After one such failure its other downloads wait for the next poll (#283)
-    const down = new Set();
-    for (const req of active) {
-      if (down.has(req.download.client)) continue;
-      let st;
-      try { st = await clientStatus(req.download); } catch (e) {
-        if (unreachable(e)) {
-          down.add(req.download.client);
-          log('Download status failed:', CLIENT_NAMES[req.download.client] || req.download.client, 'cannot be reached, its downloads are checked on the next poll:', e.message);
-        } else log('Download status failed:', req.book.title, e.message);
-        continue;
-      }
-      if (st.state === 'downloading') {
-        const now = Date.now();
-        // Spokarr was stopped or the host slept: time without a look is not time without progress, so the
-        // stall clock starts again instead of raising a false "stalled" alert on the first poll back
-        const seen = lastLook.get(req.id);
-        lastLook.set(req.id, now);
-        if (seen === undefined || now - seen > 10 * 60e3) req.progressAt = now;
-        req.progress = st.progress || 0;
-        req.eta = st.eta || '';
-        req.misses = 0;
-        // stall detection: no progress for the configured hours while the client is actually trying
-        if (!req.progressAt || st.paused || st.queued || req.progress > (req.lastProgress ?? -1)) {
-          req.lastProgress = req.progress;
-          req.progressAt = now;
-          req.stalled = false;
+  for (const watch of state.watches) {
+    const user = state.users.find((u) => u.id === watch.requestedBy && !u.disabled);
+    if (!user || !can(user, 'request')) continue;
+    try {
+      const books = await authorBooks(watch.authorId, { limit: 200 });
+      const known = new Set(watch.knownBookIds || []);
+      const fresh = books.filter((b) => !known.has(b.id));
+      if (fresh.length) {
+        for (const media of watch.mediaTypes || ['ebook']) {
+          await createBulkRequests(user, fresh, media);
         }
-        const hours = Number(state.settings.general.stallHours) || 6;
-        if (!req.stalled && now - req.progressAt > hours * 3600e3) {
-          req.stalled = true;
-          notify('stalled', req, { hours });
-          logWarn('Download stalled:', req.book.title);
-        }
-        req.message = req.stalled ? msg('stalled', { hours })
-          // (a release picked from Chaptarr's indexers is already grabbed: Chaptarr is not searching, #28)
-          : st.waiting ? (req.release?.guid ? null : msg('chaptarr_waiting'))
-          : st.paused ? msg('paused') : st.message ? msg('client_status', { client: CLIENT_NAMES[req.download?.client] || 'SABnzbd', status: st.message }) : null;
-        continue;
+        log(`Author watch ${watch.authorName}: ${fresh.length} new book${fresh.length === 1 ? '' : 's'}`);
       }
-      if (st.state === 'missing') {
-        // a torrent added by URL takes a moment to show up; give up after about five minutes
-        req.misses = (req.misses || 0) + 1;
-        if (req.misses > 20) {
-          req.status = 'failed';
-          req.stalled = false;
-          req.message = msg('download_failed', { error: 'not found in download client' });
-          notify('failed', req, { reasonKey: 'download_failed', detail: 'not found in download client' });
-        }
-        continue;
-      }
-      if (st.state === 'failed') {
-        req.status = 'failed';
-        req.stalled = false;
-        req.message = msg('download_failed', { error: st.message || '' });
-        notify('failed', req, { reasonKey: 'download_failed', detail: st.message || '' });
-      } else if (st.state === 'done') {
-        req.status = 'processing';
-        req.progress = 100;
-        // a stalled download that finished after all: no "Stalled" badge and no "Search again" on a book in the library
-        req.stalled = false;
-        // a path left from an earlier import would make recoverInterrupted() skip this one
-        delete req.path;
-        // and the Audiobookshelf item of an earlier copy (a re-download) would keep the new one from
-        // being linked when Audiobookshelf scans it later
-        delete req.absId;
-        delete req.linkRetryAt;
-        await save.requests();
-        try {
-          // Chaptarr imports on its own – the book is already in the library
-          if (st.imported) req.path = st.path;
-          else await importDownload(req, st.path, !!st.keep);
-          // the files are in the library now: after a restart only the Audiobookshelf link is left to do.
-          // That waits for the scan, so it happens in the background, not in this poll (#287)
-          req.status = 'available';
-          req.message = absEnabled() ? msg('not_scanned_yet') : null;
-          // retryUnlinked() counts its day from here
-          req.updatedAt = new Date().toISOString();
-          await save.requests();
-          if (absEnabled()) {
-            freshLinks.add(req.id); // notified after its link attempt
-            linkRun ??= linkBooks().catch((e) => log('ABS link failed:', e.message)).finally(() => { linkRun = null; });
-          } else notify('available', req);
-        } catch (e) {
-          req.status = 'failed';
-          req.message = msg('import_failed', { error: e.message });
-          notify('failed', req, { reasonKey: 'import_failed', detail: e.message });
-          log('Import failed', req.book.title, e);
-        }
-      }
-      req.updatedAt = new Date().toISOString();
+      watch.knownBookIds = [...new Set([...(watch.knownBookIds || []), ...books.map((b) => b.id)])];
+      watch.lastCheck = Date.now();
+      await save.watches();
+    } catch (e) {
+      logWarn(`Author watch ${watch.authorName}:`, e.code || e.message);
     }
-    // progress counts once it moved by a percentage point; the API serves it from memory meanwhile
-    if (active.some((r) => persisted(r) !== before.get(r.id) || Math.abs((r.progress || 0) - savedProgress.get(r.id)) >= 1)) dirty = true;
-    if (dirty) {
-      await save.requests();
-      for (const req of active) savedProgress.set(req.id, req.progress || 0);
-    }
-  } catch (e) {
-    log('Download sync failed:', e.message);
+  }
   } finally {
-    polling = false;
+    watching = false;
+  }
+}
+
+export async function createManualRequest(user, body) {
+  if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
+  const title = String(body.title || '').trim();
+  const author = String(body.author || '').trim();
+  if (!title) throw new UserError('invalid_request');
+  const media = mediaOf(body.mediaType);
+  const book = {
+    id: `manual-${randomId(4)}`, title, authors: author ? [author] : [], isbn: String(body.isbn || '').trim(),
+    language: body.language || state.settings.general.contentLanguage, cover: '', description: '', editions: [], manual: true, mediaType: media,
+  };
+  const req = {
+    id: randomId(5), bookId: book.id, book, mediaType: media, status: can(user, 'autoApprove') ? 'searching' : 'pending',
+    requestedBy: user.id, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), manual: true,
+  };
+  state.requests.push(req);
+  await save.requests();
+  if (req.status === 'searching') queueMicrotask(() => grab(req).catch((e) => fail(req, e)));
+  return req;
+}
+
+export async function searchManual(user, body) {
+  if (!can(user, 'manageRequests') && !can(user, 'request')) throw new UserError('forbidden', {}, 403);
+  const book = { title: body.title, authors: body.author ? [body.author] : [], isbn: body.isbn || '', language: body.language, mediaType: mediaOf(body.mediaType) };
+  const rel = await findReleases(book, body.q || '');
+  return rel.map(({ link, ...r }) => r);
+}
+
+async function fail(req, e) {
+  touch(req, { status: 'failed', message: { code: e.code || 'failed', params: e.params || { message: e.message } } });
+  await save.requests();
+  logWarn(`Request ${req.book.title} failed:`, e.code || e.message);
+  await notify('failed', { title: req.book.title, body: e.message || e.code, cover: req.book.cover });
+}
+
+async function grabChaptarr(req) {
+  touch(req, { status: 'searching', progress: 0, message: null });
+  await save.requests();
+  const result = await fulfillInChaptarr(req.book, reqMedia(req));
+  req.chaptarr = { bookId: result.bookId, authorId: result.authorId || 0 };
+  if (result.available) {
+    touch(req, { status: 'available', progress: 100, message: null });
+    await save.requests();
+    const ready = reqMedia(req) === 'audiobook' ? 'is ready to listen' : 'is ready to read';
+    await notify('available', { title: req.book.title, body: `${req.book.title} ${ready}`, cover: req.book.cover });
+    log(`Chaptarr already has ${reqMedia(req)} ${req.book.title}`);
+    return req;
+  }
+  touch(req, { status: 'searching', lastSearch: Date.now(), message: null });
+  await save.requests();
+  log(`Sent ${reqMedia(req)} ${req.book.title} to Chaptarr as book ${result.bookId}`);
+  return req;
+}
+
+async function grab(req, guid) {
+  if (chaptarrEnabled() && !guid) return grabChaptarr(req);
+  touch(req, { status: 'searching', progress: 0, message: null });
+  await save.requests();
+  const book = { ...req.book, mediaType: reqMedia(req) };
+  const releases = await findReleases(book, req.searchTerm || '');
+  const pick = guid ? releases.find((r) => r.guid === guid) : releases.find((r) => r.ok);
+  if (!pick) {
+    touch(req, { status: 'not_found', message: { code: 'not_found' }, lastSearch: Date.now() });
+    await save.requests();
+    return req;
+  }
+  const download = await startClientDownload(req, pick);
+  touch(req, {
+    status: 'downloading', progress: 0, download, lastProgressAt: Date.now(), stalled: false,
+    release: { title: pick.title, size: pick.size, indexer: pick.indexer, protocol: pick.protocol, format: pick.format, guid: pick.guid },
+  });
+  await save.requests();
+  log(`Downloading ${reqMedia(req)} ${req.book.title} from ${pick.indexer}: ${pick.title}`);
+  return req;
+}
+
+export async function approveRequest(user, id, guid) {
+  const req = state.requests.find((r) => r.id === id);
+  if (!req) throw new UserError('not_found', {}, 404);
+  if (req.status !== 'pending' && req.status !== 'not_found' && req.status !== 'failed') throw new UserError('invalid_request');
+  req.decidedBy = user.id;
+  await notify('approved', { title: req.book.title, body: `${user.username} approved ${req.book.title}`, cover: req.book.cover });
+  await grab(req, guid);
+  return req;
+}
+
+export async function declineRequest(user, id) {
+  const req = state.requests.find((r) => r.id === id);
+  if (!req) throw new UserError('not_found', {}, 404);
+  touch(req, { status: 'declined', decidedBy: user.id });
+  await save.requests();
+  await notify('declined', { title: req.book.title, body: `${req.book.title} was declined`, cover: req.book.cover });
+  return req;
+}
+
+export async function requestWithRelease(user, bookId, guid, q, mediaType = 'ebook') {
+  const media = mediaOf(mediaType);
+  let req = state.requests.find((r) => sameMedia(r, bookId, media) && r.status !== 'declined');
+  if (!req) {
+    const book = { ...(await bookFor(bookId)), mediaType: media };
+    req = {
+      id: randomId(5), bookId: book.id, book, mediaType: media, status: 'searching', searchTerm: q || '',
+      requestedBy: user.id, decidedBy: user.id, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    };
+    state.requests.push(req);
+  } else {
+    req.searchTerm = q || req.searchTerm || '';
+    req.decidedBy = user.id;
+  }
+  await grab(req, guid);
+  return req;
+}
+
+async function collectFiles(root, exts) {
+  const st = await fs.stat(root).catch(() => null);
+  if (!st) return [];
+  if (st.isFile()) return exts.has(path.extname(root).toLowerCase()) ? [root] : [];
+  const out = [];
+  const walk = async (dir) => {
+    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) await walk(p);
+      else if (exts.has(path.extname(e.name).toLowerCase())) out.push(p);
+    }
+  };
+  await walk(root);
+  return out;
+}
+
+async function placeFile(src, dest, keep) {
+  await fs.mkdir(path.dirname(dest), { recursive: true });
+  if (keep) {
+    try { await fs.link(src, dest); return; } catch { /* copy below */ }
+    await fs.copyFile(src, dest);
+    return;
+  }
+  try { await fs.rename(src, dest); } catch {
+    await fs.copyFile(src, dest);
+    await fs.unlink(src).catch(() => {});
+  }
+}
+
+async function writeSidecar(dir, book, user, mediaType) {
+  const meta = {
+    title: book.title, authors: book.authors || [], isbn: book.isbn || '', language: book.language || '',
+    year: book.year || '', description: book.description || '', subjects: book.subjects || [],
+    catalogId: book.manual ? '' : book.id,
+    openLibraryId: String(book.id || '').startsWith('OL') ? book.id : '',
+    hardcoverId: String(book.id || '').startsWith('HC') ? book.id : '',
+    mediaType,
+    requestedBy: user?.username || '',
+  };
+  await fs.writeFile(path.join(dir, 'metadata.json'), JSON.stringify(meta, null, 2));
+  if (book.cover) {
+    try {
+      const r = await fetch(book.cover, { signal: AbortSignal.timeout(15000) });
+      if (r.ok) await fs.writeFile(path.join(dir, 'cover.jpg'), Buffer.from(await r.arrayBuffer()));
+    } catch { /* cover is optional */ }
+  }
+}
+
+async function importEbook(req, src, keep) {
+  const files = await collectFiles(src, EBOOK_EXT);
+  if (!files.length) throw new UserError('no_ebook_files');
+  files.sort((a, b) => (EBOOK_RANK[path.extname(b).toLowerCase()] || 0) - (EBOOK_RANK[path.extname(a).toLowerCase()] || 0));
+  const best = files[0];
+  const destDir = libraryPath(LIBRARY_DIR, folderParts(currentTemplate(state.settings), req.book));
+  const ext = path.extname(best).toLowerCase();
+  const dest = path.join(destDir, `${safeName(cleanTitle(req.book.title) || req.book.title)}${ext}`);
+  if (fss.existsSync(dest)) {
+    logWarn(`${dest} already exists, keeping the library copy`);
+  } else {
+    await placeFile(best, dest, keep);
+  }
+  return dest;
+}
+
+async function importAudiobook(req, src, keep) {
+  const files = await collectFiles(src, AUDIO_EXT);
+  if (!files.length) throw new UserError('no_audiobook_files');
+  files.sort((a, b) => (AUDIO_RANK[path.extname(b).toLowerCase()] || 0) - (AUDIO_RANK[path.extname(a).toLowerCase()] || 0)
+    || a.localeCompare(b));
+  const destDir = libraryPath(AUDIOBOOK_DIR, folderParts(currentTemplate(state.settings), req.book));
+  const existing = await collectFiles(destDir, AUDIO_EXT);
+  if (existing.length) {
+    logWarn(`${destDir} already has audiobook files, keeping the library copy`);
+    return destDir;
+  }
+  const author = firstAuthor((req.book.authors || [])[0]) || 'Unknown';
+  const title = cleanTitle(req.book.title) || req.book.title;
+  if (files.length === 1) {
+    const ext = path.extname(files[0]).toLowerCase();
+    const dest = path.join(destDir, `${safeName(`${author} - ${title}`)}${ext}`);
+    await placeFile(files[0], dest, keep);
+    return dest;
+  }
+  for (const file of files) {
+    await placeFile(file, path.join(destDir, path.basename(file)), keep);
+  }
+  return destDir;
+}
+
+async function importDownload(req, src, keep) {
+  touch(req, { status: 'processing', progress: 100 });
+  await save.requests();
+  const media = reqMedia(req);
+  const dest = media === 'audiobook' ? await importAudiobook(req, src, keep) : await importEbook(req, src, keep);
+  const destDir = libraryPath(libraryRoot(media), folderParts(currentTemplate(state.settings), req.book));
+  const user = state.users.find((u) => u.id === req.requestedBy);
+  await writeSidecar(destDir, req.book, user, media);
+  libraryCache.at = 0;
+  touch(req, { status: 'available', path: dest, message: null });
+  await save.requests();
+  const ready = media === 'audiobook' ? 'is ready to listen' : 'is ready to read';
+  await notify('available', { title: req.book.title, body: `${req.book.title} ${ready}`, cover: req.book.cover });
+  log(`Imported ${media} ${req.book.title} → ${dest}`);
+}
+
+export async function poll() {
+  const stallMs = (Number(state.settings.general.stallHours) || 6) * 3600e3;
+  if (chaptarrEnabled()) {
+    for (const req of state.requests.filter((r) => r.chaptarr?.bookId && ['searching', 'downloading', 'processing'].includes(r.status))) {
+      try {
+        const st = await chaptarrBookState(req.chaptarr.bookId);
+        if (st.state === 'available') {
+          libraryCache.at = 0;
+          touch(req, { status: 'available', progress: 100, message: null, release: st.release || req.release || null });
+          await save.requests();
+          const ready = reqMedia(req) === 'audiobook' ? 'is ready to listen' : 'is ready to read';
+          await notify('available', { title: req.book.title, body: `${req.book.title} ${ready}`, cover: req.book.cover });
+        } else if (st.state === 'failed') {
+          await fail(req, { code: 'failed', message: st.message || 'Chaptarr download failed' });
+        } else if (st.state !== req.status || (st.progress || 0) !== (req.progress || 0)) {
+          touch(req, { status: st.state, progress: st.progress || 0, eta: st.eta || '', release: st.release || req.release || null });
+          await save.requests();
+        }
+      } catch (e) {
+        logWarn(`Chaptarr poll ${req.book.title}:`, e.params?.message || e.code || e.message);
+      }
+    }
+  }
+  for (const req of state.requests.filter((r) => r.status === 'downloading' && r.download)) {
+    try {
+      const st = await clientStatus(req.download);
+      if (st.state === 'downloading') {
+        const progressed = (st.progress || 0) > (req.progress || 0);
+        touch(req, { progress: st.progress || 0, eta: st.eta || '', lastProgressAt: progressed ? Date.now() : req.lastProgressAt });
+        if (!req.stalled && Date.now() - (req.lastProgressAt || Date.now()) > stallMs) {
+          req.stalled = true;
+          await notify('stalled', { title: req.book.title, body: `${req.book.title} has stalled`, cover: req.book.cover });
+        }
+        await save.requests();
+      } else if (st.state === 'done') {
+        await importDownload(req, st.path, !!st.keep);
+      } else if (st.state === 'failed' || st.state === 'missing') {
+        await fail(req, { code: st.state, message: st.message || st.state });
+      }
+    } catch (e) {
+      logWarn(`Poll ${req.book.title}:`, e.message);
+    }
+  }
+  if (state.watches.some((w) => Date.now() - (w.lastCheck || 0) > 30 * 60e3)) {
+    pollWatches().catch((e) => logWarn('Author watches:', e.message));
+  }
+  const retryH = Number(state.settings.general.retryHours) || 0;
+  if (retryH > 0) {
+    for (const req of state.requests.filter((r) => r.status === 'not_found' || (chaptarrEnabled() && r.chaptarr?.bookId && r.status === 'searching'))) {
+      if (Date.now() - (req.lastSearch || 0) < retryH * 3600e3) continue;
+      grab(req).catch((e) => fail(req, e));
+    }
   }
 }

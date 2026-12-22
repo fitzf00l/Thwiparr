@@ -1,14 +1,9 @@
 {
-  "name": "Spokarr",
-  "short_name": "Spokarr",
-  "description": "Request and download audiobooks for your Audiobookshelf library",
+  "name": "Leafarr",
+  "short_name": "Leafarr",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0f1420",
   "theme_color": "#0f1420",
-  "icons": [
-    { "src": "/logo.svg", "sizes": "any", "type": "image/svg+xml" },
-    { "src": "/icon-180.png", "sizes": "180x180", "type": "image/png" },
-    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
-  ]
+  "icons": [{ "src": "/logo.svg?v=greenleaf", "sizes": "any", "type": "image/svg+xml" }]
 }

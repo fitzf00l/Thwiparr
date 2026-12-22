@@ -1,16 +1,16 @@
-# Example setup. Adjust the volume paths to your system.
 services:
-  spokarr:
-    image: ghcr.io/blugdeg/spokarr:latest
-    container_name: spokarr
+  leafarr:
+    build: .
+    container_name: leafarr
     restart: unless-stopped
     ports:
-      - "5057:5057"
+      - "5058:5058"
     volumes:
-      - ./data:/data                 # settings, users, requests
-      # The disk SABnzbd downloads to – imports are a fast move on the same disk
+      - ./data:/data
       - /path/to/media:/media
     environment:
-      LIBRARY_DIR: /media/audiobooks # where Spokarr puts finished audiobooks
-      PUID: 1000                     # run as the user that owns your media files
+      LIBRARY_DIR: /media/Books
+      AUDIOBOOK_DIR: /media/Audiobooks
+      HARDCOVER_API_TOKEN:
+      PUID: 1000
       PGID: 1000

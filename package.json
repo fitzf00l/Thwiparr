@@ -1,17 +1,17 @@
 {
-  "name": "spokarr",
-  "version": "0.16.1",
-  "description": "Request and download audiobooks for your Audiobookshelf library – Audible catalog, Newznab indexers, SABnzbd",
+  "name": "leafarr",
+  "version": "0.6.0",
+  "description": "Request ebooks and audiobooks through Chaptarr, Hardcover, and Open Library",
   "type": "module",
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",
-    "check": "for f in server.mjs src/*.mjs public/*.js public/pages/*.js; do node --check $f || exit 1; done",
+    "check": "node --check server.mjs && node --check src/util.mjs && node --check src/store.mjs && node --check src/auth.mjs && node --check src/catalog.mjs && node --check src/hardcover.mjs && node --check src/chaptarr.mjs && node --check src/indexers.mjs && node --check src/downloads.mjs && node --check src/qbit.mjs && node --check src/sab.mjs && node --check src/nzbget.mjs && node --check src/transmission.mjs && node --check src/naming.mjs && node --check src/requests.mjs && node --check src/notify.mjs && node --check public/app.js",
     "test": "node --test test/*.test.mjs"
   },
   "engines": {
     "node": ">=20"
   },
   "license": "MIT",
-  "keywords": ["audiobooks", "audiobookshelf", "sabnzbd", "newznab", "arr", "selfhosted"]
+  "keywords": ["ebooks", "audiobooks", "hardcover", "openlibrary", "sabnzbd", "newznab", "arr", "selfhosted"]
 }
