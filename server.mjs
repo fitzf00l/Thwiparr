@@ -12,6 +12,7 @@ import {
 import { mylarAvailability, mylarEnabled, testMylar } from './src/mylar.mjs';
 import { testComicvine } from './src/comicvine.mjs';
 import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
+import { addOwned, finishWizard, libraryStatus, ownedLibrary, scanLibrary } from './src/library.mjs';
 import { folderParts, parseFolderTemplate, PREVIEW_BOOKS } from './src/naming.mjs';
 import { EVENTS, testNotify } from './src/notify.mjs';
 import { testNzbget } from './src/nzbget.mjs';
@@ -231,11 +232,12 @@ const MANAGER = { auth: true, perm: 'manageRequests' };
 const ADMIN = { auth: true, admin: true };
 
 route('GET', '/api/health', PUBLIC_ROUTE, () => ({ ok: true, version: VERSION }));
-route('GET', '/api/status', PUBLIC_ROUTE, ({ user }) => ({
+route('GET', '/api/status', PUBLIC_ROUTE, async ({ user }) => ({
   version: VERSION,
   setupRequired: setupRequired(),
   catalog: catalogName(),
   user: publicUser(user),
+  library: user ? await libraryStatus() : null,
 }));
 route('POST', '/api/setup', PUBLIC_ROUTE, async ({ req, res, body }) => {
   const user = await setupOwner(body);
@@ -266,6 +268,13 @@ route('GET', '/api/config', USER, () => ({
   catalog: catalogName(),
   mylar: mylarEnabled(),
 }));
+route('GET', '/api/library', USER, async () => ({ ...(await libraryStatus()), owned: ownedLibrary() }));
+route('GET', '/api/library/scan', USER, async ({ url }) => scanLibrary({ matchCatalog: url.searchParams.get('match') !== '0' }));
+route('POST', '/api/library/add', USER, async ({ user, body }) => addOwned(user, body));
+route('POST', '/api/library/wizard', USER, async ({ user, body }) => {
+  if (body?.finish === false) throw new UserError('invalid_request');
+  return finishWizard(user);
+});
 route('GET', '/api/discover', USER, async () => {
   const rows = await discoverRows(state.settings.general.discoverGenres, state.settings.general.rowItems || 18);
   return Promise.all(rows.map(async (r) => ({ ...r, items: await annotate(r.items) })));
