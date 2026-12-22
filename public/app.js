@@ -128,7 +128,7 @@ async function refreshStatus() {
 
 function authShell(title, subtitle, formHtml) {
   return `<div class="auth"><div class="auth-card">
-    <div class="auth-brand"><img src="/logo.svg?v=thwip3" alt="" width="52" height="52"><span>Thwiparr</span></div>
+    <div class="auth-brand"><img src="/logo.svg?v=thwip4" alt="" width="52" height="52"><span>Thwiparr</span></div>
     <h1>${title}</h1>
     <p class="muted">${subtitle}</p>
     ${formHtml}
