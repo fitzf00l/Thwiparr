@@ -7,18 +7,18 @@
       <path d="M49.2 119.2h31.2l3.4-23.4 7.6-5.4 17.8-14.2 9.4-11.2-7.2-8.6-13.4 9.2-2.6-32.6c-.3-5.6-5-9.8-10.6-9.4-5.5.4-9.6 5.2-9.2 10.8l1.8 28.2-5.6 1.4-4.4-1.8-2.8-1.2-2.6-36.8c-.4-5.8-5.4-10.2-11.2-9.8-5.8.4-10.2 5.4-9.8 11.2l2.2 36.4-7.6 4.2c-5.8 3.2-8.6 10-7 16.4l3.2 14.4 2.8 22.6Z"/>
     </clipPath>
   </defs>
-  <rect width="128" height="128" rx="32" fill="#121826"/>
-  <g clip-path="url(#badge)" fill="none" stroke="#fda4af" stroke-linecap="round" opacity=".22">
+  <rect width="128" height="128" rx="32" fill="#dc1f2e"/>
+  <g clip-path="url(#badge)" fill="none" stroke="#ffffff" stroke-linecap="round" opacity=".55">
     <path stroke-width="1.4" d="M64 64 10 10M64 64 64 6M64 64 118 10M64 64 122 64M64 64 118 118M64 64 64 122M64 64 10 118M64 64 6 64"/>
     <path stroke-width="1.15" d="M64 44c11 0 20 9 20 20s-9 20-20 20-20-9-20-20 9-20 20-20Z"/>
     <path stroke-width="1.15" d="M64 28c20 0 36 16 36 36s-16 36-36 36-36-16-36-36 16-36 36-36Z"/>
     <path stroke-width="1.15" d="M64 12c29 0 52 23 52 52s-23 52-52 52S12 93 12 64 35 12 64 12Z"/>
   </g>
 
-  <path fill="#dc1f2e" stroke="#0a0a0a" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"
+  <path fill="#2563eb" stroke="#1e3a8a" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"
         d="M49.2 119.2h31.2l3.4-23.4 7.6-5.4 17.8-14.2 9.4-11.2-7.2-8.6-13.4 9.2-2.6-32.6c-.3-5.6-5-9.8-10.6-9.4-5.5.4-9.6 5.2-9.2 10.8l1.8 28.2-5.6 1.4-4.4-1.8-2.8-1.2-2.6-36.8c-.4-5.8-5.4-10.2-11.2-9.8-5.8.4-10.2 5.4-9.8 11.2l2.2 36.4-7.6 4.2c-5.8 3.2-8.6 10-7 16.4l3.2 14.4 2.8 22.6Z"/>
 
-  <g clip-path="url(#glove)" fill="none" stroke="#0a0a0a" stroke-width="1.55" stroke-linecap="round">
+  <g clip-path="url(#glove)" fill="none" stroke="#ffffff" stroke-width="1.55" stroke-linecap="round">
     <path d="M42.2 26.8h16.2M41.8 33.2h16.8M41.8 39.6h16.4M42.6 46h15.2M43.6 52.4h13.8M44.6 58.6h12.4"/>
     <path d="M50.4 19.6v42.2"/>
     <path d="M84.8 29.4h16M84.4 35.8h16.4M84.8 42.2h15.8M85.8 48.6h14.4M87 55h12.8"/>
@@ -33,18 +33,18 @@
     <path d="M57.4 97v21.2M65.4 96.2v22.6M73.4 97v21.2"/>
   </g>
 
-  <g fill="#dc1f2e" stroke="#0a0a0a" stroke-width="2.6" stroke-linejoin="round">
+  <g fill="#2563eb" stroke="#1e3a8a" stroke-width="2.6" stroke-linejoin="round">
     <rect x="57.6" y="47.4" width="13.4" height="33.6" rx="6.7"/>
     <rect x="71" y="48.8" width="12.8" height="31.8" rx="6.4"/>
   </g>
-  <g fill="none" stroke="#0a0a0a" stroke-width="1.4" stroke-linecap="round">
+  <g fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round">
     <path d="M59 54.6h10.6M59 60.4h10.6M59 66.2h10.6M59 72h10.6M59 77.4h10.6"/>
     <path d="M64.3 50.6v28.2"/>
     <path d="M72.4 55.8h10M72.4 61.6h10M72.4 67.4h10M72.4 73.2h10M72.4 78.4h10"/>
     <path d="M77.4 52v27.2"/>
   </g>
 
-  <rect x="59.2" y="97.6" width="12.4" height="15.6" rx="2.2" fill="#a1a1aa" stroke="#0a0a0a" stroke-width="1.8"/>
-  <rect x="61.8" y="100.4" width="7.2" height="4" rx="1" fill="#f4f4f5" stroke="#0a0a0a" stroke-width="1"/>
-  <circle cx="65.4" cy="109.2" r="1.55" fill="#0a0a0a"/>
+  <rect x="59.2" y="97.6" width="12.4" height="15.6" rx="2.2" fill="#1d4ed8" stroke="#1e3a8a" stroke-width="1.8"/>
+  <rect x="61.8" y="100.4" width="7.2" height="4" rx="1" fill="#93c5fd" stroke="#1e3a8a" stroke-width="1"/>
+  <circle cx="65.4" cy="109.2" r="1.55" fill="#1e3a8a"/>
 </svg>
