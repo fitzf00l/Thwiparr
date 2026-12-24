@@ -1,5 +1,5 @@
 // Thwiparr – comic request manager
-// Comic Vine / Open Library catalog → Mylar, or Newznab / Prowlarr → download clients → library folder
+// Comic Vine / Open Library catalog → Mylar or Issuarr, or Newznab / Prowlarr → download clients → library folder
 import http from 'node:http';
 import fss from 'node:fs';
 import path from 'node:path';
@@ -9,7 +9,7 @@ import {
   applyEdition, authorBooks, catalogName, discoverRows, GENRES, getAuthor, getSeries, searchAuthors, searchCatalog,
   searchSeries, seriesBooks, subjectBooks, validAuthorId, validBookId, validSeriesId,
 } from './src/catalog.mjs';
-import { mylarAvailability, mylarEnabled, testMylar } from './src/mylar.mjs';
+import { backendEnabled, comicsBackend, managerAvailability, testIssuarr, testMylar } from './src/mylar.mjs';
 import { testComicvine } from './src/comicvine.mjs';
 import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
 import { folderParts, parseFolderTemplate, PREVIEW_BOOKS } from './src/naming.mjs';
@@ -37,8 +37,8 @@ async function annotate(books, { remote = false } = {}) {
   const st = await statusResolver();
   return Promise.all(books.map(async (b) => {
     const status = st(b) || { comic: null };
-    if (remote && mylarEnabled()) {
-      const avail = await mylarAvailability(b);
+    if (remote && backendEnabled()) {
+      const avail = await managerAvailability(b);
       if (avail.comic) status.comic = { state: 'available' };
       if (avail.comic) status.state = 'available';
     }
@@ -59,6 +59,8 @@ const mask = (s) => {
   out.comicvine.hasApiKey = !!out.comicvine.apiKey; out.comicvine.apiKey = '';
   out.mylar = out.mylar || { enabled: false, url: '', apiKey: '' };
   out.mylar.hasApiKey = !!out.mylar.apiKey; out.mylar.apiKey = '';
+  out.issuarr = out.issuarr || { enabled: false, url: '', apiKey: '' };
+  out.issuarr.hasApiKey = !!out.issuarr.apiKey; out.issuarr.apiKey = '';
   out.sab.hasApiKey = !!out.sab.apiKey; out.sab.apiKey = '';
   out.prowlarr.hasApiKey = !!out.prowlarr.apiKey; out.prowlarr.apiKey = '';
   for (const sec of [out.qbit, out.nzbget, out.transmission]) { sec.hasPassword = !!sec.password; sec.password = ''; }
@@ -106,6 +108,10 @@ function applySettings(body) {
     };
     if (s.comicvine.apiKey && h.enabled === undefined) s.comicvine.enabled = true;
   }
+  if (body.general?.comicsBackend !== undefined) {
+    const choice = String(body.general.comicsBackend || 'indexers');
+    s.general.comicsBackend = ['mylar', 'issuarr', 'indexers'].includes(choice) ? choice : 'indexers';
+  }
   if (body.mylar) {
     const c = body.mylar;
     s.mylar = {
@@ -114,6 +120,27 @@ function applySettings(body) {
       apiKey: keepKey(c.apiKey, s.mylar?.apiKey || ''),
     };
     if (s.mylar.apiKey && c.enabled === undefined) s.mylar.enabled = true;
+  }
+  if (body.issuarr) {
+    const c = body.issuarr;
+    s.issuarr = {
+      enabled: c.enabled !== undefined ? bool(c.enabled) : s.issuarr?.enabled,
+      url: c.url !== undefined ? trimUrl(c.url) : s.issuarr?.url,
+      apiKey: keepKey(c.apiKey, s.issuarr?.apiKey || ''),
+    };
+    if (s.issuarr.apiKey && c.enabled === undefined) s.issuarr.enabled = true;
+  }
+  if (body.general?.comicsBackend !== undefined || body.mylar || body.issuarr) {
+    let choice = s.general.comicsBackend || (s.mylar?.enabled ? 'mylar' : s.issuarr?.enabled ? 'issuarr' : 'indexers');
+    if (body.general?.comicsBackend === undefined) {
+      if (body.issuarr?.enabled === true) choice = 'issuarr';
+      else if (body.mylar?.enabled === true) choice = 'mylar';
+      else if (body.issuarr?.enabled === false && choice === 'issuarr') choice = 'indexers';
+      else if (body.mylar?.enabled === false && choice === 'mylar') choice = 'indexers';
+    }
+    s.general.comicsBackend = ['mylar', 'issuarr', 'indexers'].includes(choice) ? choice : 'indexers';
+    if (s.mylar) s.mylar.enabled = s.general.comicsBackend === 'mylar';
+    if (s.issuarr) s.issuarr.enabled = s.general.comicsBackend === 'issuarr';
   }
   if (body.sab) {
     const b = body.sab;
@@ -264,7 +291,9 @@ route('GET', '/api/config', USER, () => ({
   genres: state.settings.general.discoverGenres || [],
   language: state.settings.general.contentLanguage,
   catalog: catalogName(),
-  mylar: mylarEnabled(),
+  mylar: comicsBackend() === 'mylar',
+  issuarr: comicsBackend() === 'issuarr',
+  backend: comicsBackend(),
 }));
 route('GET', '/api/discover', USER, async () => {
   const rows = await discoverRows(state.settings.general.discoverGenres, state.settings.general.rowItems || 18);
@@ -416,6 +445,10 @@ route('POST', '/api/settings/test/comicvine', ADMIN, async ({ body }) => testCom
 route('POST', '/api/settings/test/mylar', ADMIN, async ({ body }) => testMylar({
   url: trimUrl(body.url ?? state.settings.mylar?.url),
   apiKey: keepKey(body.apiKey, state.settings.mylar?.apiKey || ''),
+}));
+route('POST', '/api/settings/test/issuarr', ADMIN, async ({ body }) => testIssuarr({
+  url: trimUrl(body.url ?? state.settings.issuarr?.url),
+  apiKey: keepKey(body.apiKey, state.settings.issuarr?.apiKey || ''),
 }));
 route('POST', '/api/settings/test/sab', ADMIN, async ({ body }) => testSab({
   url: trimUrl(body.url ?? state.settings.sab.url), apiKey: keepKey(body.apiKey, state.settings.sab.apiKey), category: body.category ?? state.settings.sab.category,

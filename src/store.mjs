@@ -65,6 +65,7 @@ function settingsFromEnv() {
       retryHours: env.RETRY_HOURS !== undefined && env.RETRY_HOURS !== '' ? Number(env.RETRY_HOURS) : 12,
       requireAuthor: false,
       preferredFormats: ['cbz', 'cbr', 'cb7', 'pdf'],
+      comicsBackend: env.ISSUARR_URL && !env.MYLAR_URL ? 'issuarr' : env.MYLAR_URL ? 'mylar' : 'indexers',
     },
     notifications: {
       discord: { enabled: false, webhook: '', events: ['pending', 'available', 'failed', 'stalled'] },
@@ -81,6 +82,11 @@ function settingsFromEnv() {
       enabled: !!env.MYLAR_URL,
       url: trimUrl(env.MYLAR_URL),
       apiKey: env.MYLAR_API_KEY || '',
+    },
+    issuarr: {
+      enabled: !!env.ISSUARR_URL && !env.MYLAR_URL,
+      url: trimUrl(env.ISSUARR_URL),
+      apiKey: env.ISSUARR_API_KEY || '',
     },
     sab: {
       enabled: !!env.SAB_URL,
@@ -152,6 +158,7 @@ export async function loadState() {
       },
       comicvine: { ...seed.comicvine, ...stored.comicvine },
       mylar: { ...seed.mylar, ...stored.mylar },
+      issuarr: { ...seed.issuarr, ...stored.issuarr },
       library: { ...seed.library, ...stored.library },
       sab: { ...seed.sab, ...stored.sab },
       nzbget: { ...seed.nzbget, ...stored.nzbget },
@@ -169,6 +176,13 @@ export async function loadState() {
   delete state.settings.chaptarr;
   if (!state.settings.comicvine) state.settings.comicvine = { ...seed.comicvine };
   if (!state.settings.mylar) state.settings.mylar = { ...seed.mylar };
+  if (!state.settings.issuarr) state.settings.issuarr = { ...seed.issuarr };
+  if (!stored?.general?.comicsBackend) {
+    state.settings.general.comicsBackend = state.settings.issuarr?.enabled ? 'issuarr'
+      : state.settings.mylar?.enabled ? 'mylar'
+        : (state.settings.general.comicsBackend || 'indexers');
+  }
+  if (!state.settings.prowlarr) state.settings.prowlarr = { ...seed.prowlarr };
   if (!state.settings.prowlarr.categories) state.settings.prowlarr.categories = seed.prowlarr.categories;
   state.settings.indexers = (state.settings.indexers || []).map((ix) => ({
     ...ix, categories: ix.categories || '7030,7000',

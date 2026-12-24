@@ -28,6 +28,19 @@ const ERRORS = {
   mylar_unreachable: 'Mylar is not reachable.',
   mylar_not_found: 'Mylar could not match this issue.',
   mylar_error: 'Mylar returned an error.',
+  issuarr_incomplete: 'Add the Issuarr address and API key in Settings first.',
+  issuarr_bad_key: 'Issuarr rejected the API key.',
+  issuarr_unreachable: 'Issuarr is not reachable.',
+  issuarr_not_found: 'Issuarr could not match this issue.',
+  issuarr_error: 'Issuarr returned an error.',
+  prowlarr_incomplete: 'Add the Prowlarr address and API key first.',
+  prowlarr_bad_key: 'Prowlarr rejected the API key.',
+  prowlarr_unreachable: 'Prowlarr is not reachable.',
+  prowlarr_timeout: 'Prowlarr timed out.',
+  indexer_incomplete: 'Add the indexer address and API key first.',
+  indexer_unreachable: 'The indexer is not reachable.',
+  indexer_bad_key: 'The indexer rejected the API key.',
+  indexer_error: 'The indexer returned an error.',
   invalid_author: 'That creator could not be found.',
   invalid_series: 'That series could not be found.',
   invalid_book: 'That issue could not be found.',
@@ -376,7 +389,7 @@ async function renderBook(id, editionFromHash = '') {
           <div class="actions">
             ${lib?.state !== 'available' && (!req || ['declined', 'failed', 'not_found'].includes(req.status)) && can('request') ? `<button class="btn" id="request-btn">Request issue</button>` : ''}
             ${can('manageRequests') && req?.status === 'pending' ? `<button class="btn ok" id="approve-btn">Approve</button><button class="btn secondary" id="decline-btn">Decline</button>` : ''}
-            ${can('manageRequests') && !config.mylar ? `<button class="btn secondary" id="releases-btn">View releases</button>` : ''}
+            ${can('manageRequests') && !config.backend ? `<button class="btn secondary" id="releases-btn">View releases</button>` : ''}
             ${can('request') && book.series?.id ? `<button class="btn secondary" id="series-btn">Request series</button>` : ''}
             ${can('request') && (book.writerIds?.[0] || book.authorIds?.[0]) ? `<a class="btn secondary" href="#/author/${esc(book.writerIds?.[0] || book.authorIds[0])}">Creator issues</a>` : ''}
           </div>
@@ -504,7 +517,7 @@ async function renderManual() {
       <div class="two"><div><label>Issue</label><input name="issue"></div><div><label>Publisher</label><input name="publisher"></div></div>
       <div class="two"><div><label>Writer</label><input name="writer"></div><div><label>Artist</label><input name="artist"></div></div>
       <div class="two"><div><label>Volume</label><input name="volume"></div><div><label>Search term</label><input name="q" placeholder="Optional indexer query"></div></div>
-      <div class="actions"><button class="btn" type="submit">Request</button>${can('manageRequests') && !config.mylar ? '<button class="btn secondary" type="button" id="manual-search">Search releases</button>' : ''}</div>
+      <div class="actions"><button class="btn" type="submit">Request</button>${can('manageRequests') && !config.backend ? '<button class="btn secondary" type="button" id="manual-search">Search releases</button>' : ''}</div>
     </form><div id="manual-rel"></div>`;
   document.getElementById('manual-form').onsubmit = async (e) => {
     e.preventDefault();
@@ -558,8 +571,11 @@ function field(name, label, value, type = 'text') {
 
 async function renderSettings() {
   const s = await api('/api/settings');
-  const tabs = [['general', 'General'], ['comicvine', 'Comic Vine'], ['mylar', 'Mylar'], ['downloads', 'Download clients'], ['indexers', 'Indexers'], ['notifications', 'Notifications'], ['about', 'About']];
+  const tabs = [['general', 'General'], ['comicvine', 'Comic Vine'], ['backend', 'Comics backend'], ['downloads', 'Download clients'], ['indexers', 'Indexers'], ['notifications', 'Notifications'], ['about', 'About']];
+  if (settingsTab === 'mylar') settingsTab = 'backend';
   const my = s.mylar || {};
+  const isu = s.issuarr || {};
+  const backend = s.general?.comicsBackend || (isu.enabled ? 'issuarr' : my.enabled ? 'mylar' : 'indexers');
   view.innerHTML = `<h1>Settings</h1>
     <div class="tabs">${tabs.map(([id, label]) => `<button type="button" data-tab="${id}" class="${settingsTab === id ? 'active' : ''}">${label}</button>`).join('')}</div>
     <form id="settings-form">
@@ -578,12 +594,23 @@ async function renderSettings() {
         ${field('comicvineKey', s.comicvine?.hasApiKey ? 'API key (leave blank to keep)' : 'API key', '')}
         <button class="btn secondary" type="button" id="test-comicvine">Test</button> <span id="comicvine-test"></span>
       </div>
-      <div class="panel" data-pane="mylar" ${settingsTab === 'mylar' ? '' : 'hidden'}><h2>Mylar</h2>
-        <label class="check"><input type="checkbox" name="mylarOn" ${my.enabled ? 'checked' : ''}> Send approved requests to Mylar</label>
+      <div class="panel" data-pane="backend" ${settingsTab === 'backend' ? '' : 'hidden'}><h2>Comics backend</h2>
+        <label>Send approved requests to</label>
+        <select name="comicsBackend">
+          <option value="indexers" ${backend === 'indexers' ? 'selected' : ''}>Download clients and indexers</option>
+          <option value="mylar" ${backend === 'mylar' ? 'selected' : ''}>Mylar</option>
+          <option value="issuarr" ${backend === 'issuarr' ? 'selected' : ''}>Issuarr</option>
+        </select>
+        <p class="muted">Mylar and Issuarr search, download, and import the requested issue. Download clients and indexers stay available when neither backend is selected.</p>
+        <h2>Mylar</h2>
         ${field('mylarUrl', 'Address', my.url, 'url')}
         ${field('mylarKey', my.hasApiKey ? 'API key (leave blank to keep)' : 'API key', '')}
-        <p class="muted">Mylar searches, downloads, and imports the requested issue. Download clients and indexers stay available when Mylar is off.</p>
         <button class="btn secondary" type="button" id="test-mylar">Test</button> <span id="mylar-test"></span>
+        <h2>Issuarr</h2>
+        ${field('issuarrUrl', 'Address', isu.url, 'url')}
+        ${field('issuarrKey', isu.hasApiKey ? 'API key (leave blank to keep)' : 'API key', '')}
+        <p class="muted">Issuarr uses the same Comic Vine ids and API commands as Mylar. Turn on the Issuarr API and create a key in Issuarr first.</p>
+        <button class="btn secondary" type="button" id="test-issuarr">Test</button> <span id="issuarr-test"></span>
       </div>
       <div data-pane="downloads" ${settingsTab === 'downloads' ? '' : 'hidden'}>
         <div class="panel"><h2>SABnzbd</h2>
@@ -623,7 +650,7 @@ async function renderSettings() {
           ${field('prowlarrKey', s.prowlarr.hasApiKey ? 'API key (leave blank to keep)' : 'API key', '')}
           ${field('prowlarrCats', 'Comic categories', s.prowlarr.categories)}
           <p class="muted">Comma-separated. 7030 = comics, 7000 = books in the Newznab standard.</p>
-          <button class="btn secondary" type="button" id="test-prowlarr">Test</button>
+          <button class="btn secondary" type="button" id="test-prowlarr">Test</button> <span id="prowlarr-test"></span>
         </div>
         <div class="panel"><h2>Newznab indexer</h2>
           ${field('ixName', 'Name', s.indexers[0]?.name || '')}
@@ -654,11 +681,13 @@ async function renderSettings() {
       general: {
         appUrl: fd.get('appUrl'), contentLanguage: fd.get('contentLanguage'),
         retryHours: Number(fd.get('retryHours')), stallHours: Number(fd.get('stallHours')),
+        comicsBackend: fd.get('comicsBackend') || 'indexers',
         discoverGenres: String(fd.get('discoverGenres') || '').split(/[;,]/).map((x) => x.trim()).filter(Boolean),
       },
       library: { folderTemplate: fd.get('folderTemplate') },
       comicvine: { enabled: !!fd.get('comicvineOn'), apiKey: fd.get('comicvineKey') },
-      mylar: { enabled: !!fd.get('mylarOn'), url: fd.get('mylarUrl'), apiKey: fd.get('mylarKey') },
+      mylar: { enabled: fd.get('comicsBackend') === 'mylar', url: fd.get('mylarUrl'), apiKey: fd.get('mylarKey') },
+      issuarr: { enabled: fd.get('comicsBackend') === 'issuarr', url: fd.get('issuarrUrl'), apiKey: fd.get('issuarrKey') },
       prowlarr: { enabled: !!fd.get('prowlarrOn'), url: fd.get('prowlarrUrl'), apiKey: fd.get('prowlarrKey'), categories: fd.get('prowlarrCats') },
       sab: { enabled: !!fd.get('sabOn'), url: fd.get('sabUrl'), apiKey: fd.get('sabKey'), category: fd.get('sabCat'), pathFrom: fd.get('sabFrom'), pathTo: fd.get('sabTo') },
       qbit: { enabled: !!fd.get('qbitOn'), url: fd.get('qbitUrl'), username: fd.get('qbitUser'), password: fd.get('qbitPass'), category: fd.get('qbitCat'), pathFrom: fd.get('qbitFrom'), pathTo: fd.get('qbitTo') },
@@ -694,8 +723,21 @@ async function renderSettings() {
   const testPr = document.getElementById('test-prowlarr');
   if (testPr) testPr.onclick = async () => {
     const fd = new FormData(document.getElementById('settings-form'));
-    try { const r = await api('/api/settings/test/prowlarr', { method: 'POST', body: { url: fd.get('prowlarrUrl'), apiKey: fd.get('prowlarrKey') } }); alert(`Prowlarr ${r.version}`); }
-    catch (err) { alert(err.message); }
+    try {
+      const r = await api('/api/settings/test/prowlarr', { method: 'POST', body: { url: fd.get('prowlarrUrl'), apiKey: fd.get('prowlarrKey') } });
+      const names = (r.indexers || []).map((i) => i.name).filter(Boolean);
+      document.getElementById('prowlarr-test').textContent = names.length
+        ? `Prowlarr ${r.version || ''} · ${names.length} indexer${names.length === 1 ? '' : 's'}`.trim()
+        : `Prowlarr ${r.version || ''}`.trim();
+    } catch (err) { document.getElementById('prowlarr-test').textContent = err.message; }
+  };
+  const testIs = document.getElementById('test-issuarr');
+  if (testIs) testIs.onclick = async () => {
+    const fd = new FormData(document.getElementById('settings-form'));
+    try {
+      const r = await api('/api/settings/test/issuarr', { method: 'POST', body: { url: fd.get('issuarrUrl'), apiKey: fd.get('issuarrKey') } });
+      document.getElementById('issuarr-test').textContent = `${r.appName || 'Issuarr'} ${r.version || ''}`.trim();
+    } catch (err) { document.getElementById('issuarr-test').textContent = err.message; }
   };
   const logEl = document.getElementById('log');
   if (logEl) {
