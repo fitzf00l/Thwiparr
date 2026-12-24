@@ -1,12 +1,12 @@
 # Thwiparr
 
-Request comics. Thwiparr is the comics counterpart of [Leafarr](https://github.com/fitzf00l/leafarr). Comic Vine (or Open Library if no Comic Vine key is set) is the catalog. When Mylar is connected, an approved request is added and searched there. Without Mylar, Thwiparr looks for a matching release on your indexers, sends it to your download client, and files the finished comic into the library folder. Admins can approve requests first.
+Request comics. Thwiparr is the comics counterpart of [Leafarr](https://github.com/fitzf00l/leafarr). Comic Vine (or Open Library if no Comic Vine key is set) is the catalog. When Mylar or Issuarr is selected as the comics backend, an approved request is added and searched there. Without a comics backend, Thwiparr looks for a matching release on Prowlarr or your indexers, sends it to your download client, and files the finished comic into the library folder. Admins can approve requests first.
 
 ## What it does
 
 - Discover and search Comic Vine: covers, series, issues, publishers, writers, and artists
 - Open Library remains available when Comic Vine is not configured
-- Connect to Mylar so approved comic requests are monitored and searched there
+- Connect to Mylar or Issuarr so approved comic requests are monitored and searched there
 - Request a single issue, every issue in a series, or issues by a creator
 - Watch a series or creator for new issues
 - Creators tab for writer and artist search, series pages, and watches
@@ -47,14 +47,14 @@ Put downloads and the library on the same disk so torrents can be hardlinked.
 ## First start
 
 1. Create the owner account.
-2. In **Settings**, add a Comic Vine API key and connect Mylar. Prowlarr, indexers, and download clients are only needed when Mylar is off.
+2. In **Settings**, add a Comic Vine API key and choose a comics backend: Mylar, Issuarr, or download clients and indexers. Prowlarr, indexers, and download clients are only needed when neither Mylar nor Issuarr is selected.
 3. Other people sign in with a local account.
 
 Comic indexer categories are `7030` and `7000`. Add the broader Books category if a search finds nothing.
 
 ## Legal
 
-Thwiparr is a search and automation tool. It does not host, index, or provide any content. You are responsible for complying with the laws of your country and the terms of the services you connect. Comic Vine, Open Library, and Mylar are separate projects. Thwiparr is not affiliated with them. Leafarr is the ebook and audiobook counterpart.
+Thwiparr is a search and automation tool. It does not host, index, or provide any content. You are responsible for complying with the laws of your country and the terms of the services you connect. Comic Vine, Open Library, Mylar, Issuarr, and Prowlarr are separate projects. Thwiparr is not affiliated with them. Leafarr is the ebook and audiobook counterpart.
 
 ## License
 
