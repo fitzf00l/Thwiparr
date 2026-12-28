@@ -68,8 +68,11 @@ const prowlarrHeaders = (conf) => ({ 'X-Api-Key': conf.apiKey, Accept: 'applicat
 export async function testProwlarr(conf) {
   if (!conf.url || !conf.apiKey) throw new UserError('prowlarr_incomplete');
   const base = trimUrl(conf.url);
+  let parsed;
+  try { parsed = new URL(base); } catch { throw new UserError('prowlarr_unreachable', { url: base }); }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new UserError('prowlarr_unreachable', { url: base });
   const status = await fetchJson(`${base}/api/v1/system/status`, { headers: prowlarrHeaders(conf) }, 10000)
-    .catch((e) => { throw new UserError(e.status === 401 ? 'prowlarr_bad_key' : 'prowlarr_unreachable', { url: base }); });
+    .catch((e) => { throw new UserError(e.status === 401 || e.status === 403 ? 'prowlarr_bad_key' : 'prowlarr_unreachable', { url: base }); });
   const ix = await fetchJson(`${base}/api/v1/indexer`, { headers: prowlarrHeaders(conf) }, 10000).catch(() => []);
   return { version: status.version, indexers: (ix || []).filter((i) => i.enable).map((i) => ({ name: i.name, protocol: i.protocol })) };
 }

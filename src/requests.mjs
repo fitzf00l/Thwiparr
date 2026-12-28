@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import fss from 'node:fs';
 import path from 'node:path';
 import { applyEdition, authorBooks, getBook, seriesBooks } from './catalog.mjs';
-import { fulfillInMylar, mylarAvailability, mylarEnabled, mylarIssueState } from './mylar.mjs';
+import { backendEnabled, comicsBackend, fulfillInManager, managerAvailability, managerIssueState } from './mylar.mjs';
 import { clientStatus, startClientDownload } from './downloads.mjs';
 import { findReleases } from './indexers.mjs';
 import { currentTemplate, folderParts, libraryPath } from './naming.mjs';
@@ -117,7 +117,7 @@ async function createRequestForBook(user, book, { quiet = false, queued = false 
   const full = { ...book, mediaType: media };
   const st = await statusResolver();
   const existing = st(full);
-  const remote = mylarEnabled() ? await mylarAvailability(full) : null;
+  const remote = backendEnabled() ? await managerAvailability(full) : null;
   if (existing?.comic?.state === 'available' || remote?.comic) throw new UserError('already_available');
   if (state.requests.some((r) => sameMedia(r, full.id) && !['declined', 'failed'].includes(r.status))) throw new UserError('already_requested');
   const req = {
@@ -321,26 +321,36 @@ async function fail(req, e) {
   await notify('failed', { title: req.book.title, body: e.message || e.code, cover: req.book.cover });
 }
 
-async function grabMylar(req) {
+async function grabBackend(req) {
+  const app = comicsBackend();
   touch(req, { status: 'searching', progress: 0, message: null });
   await save.requests();
-  const result = await fulfillInMylar(req.book);
-  req.mylar = { issueId: result.issueId, volumeId: result.volumeId };
+  const result = await fulfillInManager(req.book, app);
+  const tracked = { app: result.app, issueId: result.issueId, volumeId: result.volumeId };
+  req.manager = tracked;
+  if (result.app === 'mylar') req.mylar = { issueId: result.issueId, volumeId: result.volumeId };
+  const name = result.app === 'issuarr' ? 'Issuarr' : 'Mylar';
   if (result.available) {
     touch(req, { status: 'available', progress: 100, message: null });
     await save.requests();
     await notify('available', { title: req.book.title, body: `${req.book.title} is ready to read`, cover: req.book.cover });
-    log(`Mylar already has ${req.book.title}`);
+    log(`${name} already has ${req.book.title}`);
     return req;
   }
   touch(req, { status: 'searching', lastSearch: Date.now(), message: null });
   await save.requests();
-  log(`Sent ${req.book.title} to Mylar as issue ${result.issueId}`);
+  log(`Sent ${req.book.title} to ${name} as issue ${result.issueId}`);
   return req;
 }
 
+function trackedManager(req) {
+  if (req.manager?.issueId) return req.manager;
+  if (req.mylar?.issueId) return { app: 'mylar', issueId: req.mylar.issueId, volumeId: req.mylar.volumeId };
+  return null;
+}
+
 async function grab(req, guid) {
-  if (mylarEnabled() && !guid) return grabMylar(req);
+  if (backendEnabled() && !guid) return grabBackend(req);
   touch(req, { status: 'searching', progress: 0, message: null });
   await save.requests();
   const book = { ...req.book, mediaType: 'comic' };
@@ -480,24 +490,24 @@ async function importDownload(req, src, keep) {
 
 export async function poll() {
   const stallMs = (Number(state.settings.general.stallHours) || 6) * 3600e3;
-  if (mylarEnabled()) {
-    for (const req of state.requests.filter((r) => r.mylar?.issueId && ['searching', 'downloading', 'processing'].includes(r.status))) {
-      try {
-        const st = await mylarIssueState(req.mylar.issueId);
-        if (st.state === 'available') {
-          libraryCache.at = 0;
-          touch(req, { status: 'available', progress: 100, message: null, release: st.release || req.release || null });
-          await save.requests();
-          await notify('available', { title: req.book.title, body: `${req.book.title} is ready to read`, cover: req.book.cover });
-        } else if (st.state === 'failed') {
-          await fail(req, { code: 'failed', message: st.message || 'Mylar download failed' });
-        } else if (st.state !== req.status || (st.progress || 0) !== (req.progress || 0)) {
-          touch(req, { status: st.state, progress: st.progress || 0, eta: st.eta || '', release: st.release || req.release || null });
-          await save.requests();
-        }
-      } catch (e) {
-        logWarn(`Mylar poll ${req.book.title}:`, e.params?.message || e.code || e.message);
+  for (const req of state.requests.filter((r) => trackedManager(r) && ['searching', 'downloading', 'processing'].includes(r.status))) {
+    const tracked = trackedManager(req);
+    const name = tracked.app === 'issuarr' ? 'Issuarr' : 'Mylar';
+    try {
+      const st = await managerIssueState(tracked.issueId, tracked.app);
+      if (st.state === 'available') {
+        libraryCache.at = 0;
+        touch(req, { status: 'available', progress: 100, message: null, release: st.release || req.release || null });
+        await save.requests();
+        await notify('available', { title: req.book.title, body: `${req.book.title} is ready to read`, cover: req.book.cover });
+      } else if (st.state === 'failed') {
+        await fail(req, { code: 'failed', message: st.message || `${name} download failed` });
+      } else if (st.state !== req.status || (st.progress || 0) !== (req.progress || 0)) {
+        touch(req, { status: st.state, progress: st.progress || 0, eta: st.eta || '', release: st.release || req.release || null });
+        await save.requests();
       }
+    } catch (e) {
+      logWarn(`${name} poll ${req.book.title}:`, e.params?.message || e.code || e.message);
     }
   }
   for (const req of state.requests.filter((r) => r.status === 'downloading' && r.download)) {
@@ -525,7 +535,7 @@ export async function poll() {
   }
   const retryH = Number(state.settings.general.retryHours) || 0;
   if (retryH > 0) {
-    for (const req of state.requests.filter((r) => r.status === 'not_found' || (mylarEnabled() && r.mylar?.issueId && r.status === 'searching'))) {
+    for (const req of state.requests.filter((r) => r.status === 'not_found' || (backendEnabled() && trackedManager(r) && r.status === 'searching'))) {
       if (Date.now() - (req.lastSearch || 0) < retryH * 3600e3) continue;
       grab(req).catch((e) => fail(req, e));
     }
