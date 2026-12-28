@@ -128,13 +128,14 @@ function settingsFromEnv() {
   };
 }
 
-export const state = { settings: null, users: [], sessions: {}, requests: [], watches: [] };
+export const state = { settings: null, users: [], sessions: {}, requests: [], watches: [], library: null };
 export const save = {
   settings: writer('settings.json', () => state.settings),
   users: writer('users.json', () => state.users),
   sessions: writer('sessions.json', () => state.sessions),
   requests: writer('requests.json', () => state.requests),
   watches: writer('watches.json', () => state.watches),
+  library: writer('library.json', () => state.library),
 };
 
 export async function loadState() {
@@ -178,4 +179,12 @@ export async function loadState() {
   state.sessions = await readJson('sessions.json', {}, { disposable: true });
   state.requests = await readJson('requests.json', []);
   state.watches = await readJson('watches.json', []);
+  state.library = await readJson('library.json', {
+    wizard: { completed: false, completedAt: null, completedBy: null },
+    creators: [],
+    series: [],
+  });
+  if (!state.library.wizard) state.library.wizard = { completed: false, completedAt: null, completedBy: null };
+  if (!Array.isArray(state.library.creators)) state.library.creators = [];
+  if (!Array.isArray(state.library.series)) state.library.series = [];
 }

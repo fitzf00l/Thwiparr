@@ -19,6 +19,7 @@ Request comics. Thwiparr is the comics counterpart of [Leafarr](https://github.c
 - SABnzbd, NZBGet, qBittorrent, Transmission
 - Imports comics to the library as `Series/Title`, and writes `metadata.json` plus a cover
 - Local accounts
+- Library setup wizard to scan the comic folder and record creators and series you already own
 - Discord and ntfy notifications
 - One Node.js process, JSON files, no database
 
@@ -47,8 +48,9 @@ Put downloads and the library on the same disk so torrents can be hardlinked.
 ## First start
 
 1. Create the owner account.
-2. In **Settings**, add a Comic Vine API key and connect Mylar. Prowlarr, indexers, and download clients are only needed when Mylar is off.
-3. Other people sign in with a local account.
+2. Open **Library setup** to scan the comic folder, then add or monitor creators and series you already own.
+3. In **Settings**, add a Comic Vine API key and connect Mylar. Prowlarr, indexers, and download clients are only needed when Mylar is off.
+4. Other people sign in with a local account.
 
 Comic indexer categories are `7030` and `7000`. Add the broader Books category if a search finds nothing.
 
