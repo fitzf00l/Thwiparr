@@ -1,6 +1,7 @@
 // Catalog facade: Comic Vine when configured, otherwise Open Library comics
+import crypto from 'node:crypto';
 import { state } from './store.mjs';
-import { cached, fetchJson, langName, stripHtml } from './util.mjs';
+import { cached, fetchJson, isBackground, langName, priorityQueue, stripHtml } from './util.mjs';
 import * as comicvine from './comicvine.mjs';
 
 export const validBookId = (id) => /^(OL\d+W|CVI\d+)$/.test(String(id || ''));
@@ -8,10 +9,15 @@ export const validAuthorId = (id) => /^(OL\d+A|CVP\d+)$/.test(String(id || ''));
 export const validSeriesId = (id) => /^CVV\d+$/.test(String(id || ''));
 export const catalogName = () => (comicvine.comicvineEnabled() ? 'Comic Vine' : 'Open Library');
 export const GENRES = comicvine.GENRES;
+export const catalogId = () => (comicvine.comicvineEnabled()
+  ? `cv-${crypto.createHash('sha256').update(String(state.settings.comicvine.apiKey).trim()).digest('hex').slice(0, 10)}`
+  : 'ol');
 
 const OL = 'https://openlibrary.org';
 const UA = { 'User-Agent': 'Thwiparr/0.1 (comic request manager; +https://openlibrary.org)' };
 const SEARCH_FIELDS = 'key,title,author_name,author_key,cover_i,first_publish_year,isbn,language,series_name,series_position,number_of_pages_median,subject,publisher';
+
+const ROW_FIELDS = 'key,title,author_name,author_key,cover_i,first_publish_year,series_name,series_position,publisher';
 
 const workId = (key) => String(key || '').replace(/^\/works\//, '').replace(/\/$/, '');
 const coverUrl = (id, size = 'M') => (id ? `https://covers.openlibrary.org/b/id/${id}-${size}.jpg` : '');
@@ -63,8 +69,14 @@ function fromSubjectWork(w) {
   };
 }
 
+const olBackground = priorityQueue({ gap: 300 });
+function olFetch(url) {
+  const run = () => fetchJson(url, { headers: UA }, 20000);
+  return isBackground() ? olBackground(run) : run();
+}
+
 async function ol(path) {
-  return fetchJson(`${OL}${path}`, { headers: UA }, 20000);
+  return olFetch(`${OL}${path}`);
 }
 
 export async function searchCatalog(q, { limit = 24 } = {}) {
@@ -76,7 +88,7 @@ export async function searchCatalog(q, { limit = 24 } = {}) {
     const url = /^\d{9}[\dXx]$|^\d{13}$/.test(isbn)
       ? `${OL}/search.json?isbn=${encodeURIComponent(isbn)}&limit=${limit}&fields=${SEARCH_FIELDS}`
       : `${OL}/search.json?q=${encodeURIComponent(`${query} subject:comics`)}&limit=${Math.min(40, limit * 2)}&fields=${SEARCH_FIELDS}`;
-    const d = await fetchJson(url, { headers: UA }, 20000);
+    const d = await olFetch(url);
     const docs = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id));
     const comics = docs.filter((b) => comicish(b.subjects, b.title));
     return (comics.length ? comics : docs).slice(0, limit);
@@ -89,7 +101,7 @@ export async function subjectBooks(subject, { limit = 18 } = {}) {
   if (!id) return [];
   return cached(`subject:${id}:${limit}`, 30 * 60e3, async () => {
     const q = `subject:comics ${id.replace(/_/g, ' ')}`;
-    const d = await fetchJson(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&fields=${SEARCH_FIELDS}`, { headers: UA }, 20000);
+    const d = await olFetch(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&fields=${ROW_FIELDS}`);
     const items = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id));
     if (items.length) return items;
     const fallback = await ol(`/subjects/comics.json?limit=${limit}`);
@@ -102,14 +114,31 @@ export async function trendingBooks({ limit = 18 } = {}) {
   return subjectBooks('comics', { limit });
 }
 
-export async function discoverRows(genres, limit = 18) {
-  if (comicvine.comicvineEnabled()) return comicvine.discoverRows(genres, limit);
-  const rows = [{ id: 'comics', title: 'Comics', items: await subjectBooks('comics', { limit }) }];
+export function discoverPlan(genres) {
+  const first = comicvine.comicvineEnabled() ? { id: 'recent', title: 'Recent issues' } : { id: 'comics', title: 'Comics' };
+  const rows = [first];
   for (const g of genres || []) {
-    const meta = GENRES.find((x) => x.id === g) || { id: g, name: String(g).replace(/_/g, ' ') };
+    if (rows.some((r) => r.id === g)) continue;
+    const meta = GENRES.find((x) => x.id === g);
+    rows.push({ id: g, title: meta?.name || String(g).replace(/_/g, ' ') });
+  }
+  return rows;
+}
+
+export async function discoverRow(id, limit = 18) {
+  const items = id === 'recent' || id === 'comics' ? await trendingBooks({ limit }) : await subjectBooks(id, { limit });
+  return items.slice(0, limit);
+}
+
+export async function discoverRows(genres, limit = 18) {
+  const rows = [];
+  for (const row of discoverPlan(genres)) {
     try {
-      rows.push({ id: meta.id, title: meta.name, items: await subjectBooks(meta.id, { limit }) });
-    } catch { /* skip a subject Open Library does not know */ }
+      const items = await discoverRow(row.id, limit);
+      if (items.length || row.id === 'comics') rows.push({ ...row, items });
+    } catch (e) {
+      if (row.id === 'comics') throw e;
+    }
   }
   return rows;
 }
@@ -189,7 +218,7 @@ export async function searchAuthors(q, { limit = 12 } = {}) {
   const query = String(q || '').trim();
   if (!query) return [];
   return cached(`ol:authors:${query.toLowerCase()}:${limit}`, 10 * 60e3, async () => {
-    const d = await fetchJson(`${OL}/search/authors.json?q=${encodeURIComponent(query)}&limit=${limit}`, { headers: UA }, 20000);
+    const d = await olFetch(`${OL}/search/authors.json?q=${encodeURIComponent(query)}&limit=${limit}`);
     return (d.docs || []).map((a) => ({
       foreignId: String(a.key || '').replace(/^\/authors\//, ''),
       name: a.name || 'Unknown',
@@ -240,6 +269,23 @@ export async function authorBooks(id, { limit = 200 } = {}) {
     })).filter((b) => /^OL\d+W$/.test(b.id));
   });
 }
+
+export async function authorBookIds(id, { limit = 200 } = {}) {
+  if (/^CVP\d+$/i.test(String(id || ''))) return comicvine.authorIssueIds(id);
+  return (await authorBooks(id, { limit })).map((b) => b.id);
+}
+
+export async function matchAuthors(q) {
+  if (comicvine.comicvineEnabled()) return comicvine.matchAuthors(q);
+  return searchAuthors(q, { limit: 8 });
+}
+
+export async function matchSeries(q) {
+  if (comicvine.comicvineEnabled()) return comicvine.matchSeries(q);
+  return [];
+}
+
+export const canMatchSeries = () => comicvine.comicvineEnabled();
 
 export async function searchSeries(q, { limit = 12 } = {}) {
   if (comicvine.comicvineEnabled()) return comicvine.searchSeries(q, { limit });

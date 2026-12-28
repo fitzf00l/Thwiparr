@@ -1,6 +1,7 @@
 const view = document.getElementById('view');
 const authBox = document.getElementById('auth');
 const appBox = document.getElementById('app');
+const bootBox = document.getElementById('boot-loading');
 const ERRORS = {
   login_failed: 'Wrong username or password.',
   login_rate_limited: 'Too many sign-in attempts. Wait a few minutes.',
@@ -105,6 +106,7 @@ const credits = (book) => {
 };
 
 function setChrome(on) {
+  bootBox.hidden = true;
   authBox.hidden = on;
   appBox.hidden = !on;
   document.getElementById('nav-users').hidden = status.user?.role !== 'admin';
@@ -141,7 +143,14 @@ function card(book) {
 
 async function refreshStatus() {
   status = await api('/api/status');
-  if (status.user) config = await api('/api/config').catch(() => ({}));
+  if (status.user) {
+    if (appBox.hidden) {
+      setChrome(true);
+      markNav();
+      view.innerHTML = '<p class="muted">Loading…</p>';
+    }
+    config = await api('/api/config').catch(() => ({}));
+  }
 }
 
 function authShell(title, subtitle, formHtml) {
@@ -256,15 +265,43 @@ function bindSetupBanner() {
   };
 }
 
+let discoverRun = 0;
 async function renderDiscover() {
-  const hash = location.hash.replace(/^#/, '') || '/';
-  view.innerHTML = `${sessionStorage.getItem('thwiparr.wizardSkip') === '1' ? '' : setupBanner()}<p class="muted">Loading catalog…</p>`;
+  const run = ++discoverRun;
+  const banner = sessionStorage.getItem('thwiparr.wizardSkip') === '1' ? '' : setupBanner();
+  view.innerHTML = `${banner}<div id="discover-rows"><p class="muted">Loading catalog…</p></div>`;
   bindSetupBanner();
-  const rows = await api('/api/discover');
-  const now = location.hash.replace(/^#/, '') || '/';
-  if (now !== hash && now !== '/' && now !== '') return;
-  view.innerHTML = `${sessionStorage.getItem('thwiparr.wizardSkip') === '1' ? '' : setupBanner()}` + rowsHtml(rows);
-  bindSetupBanner();
+  const box = document.getElementById('discover-rows');
+  const live = () => run === discoverRun && box.isConnected;
+  const rows = await api('/api/discover/rows');
+  if (!live()) return;
+  box.innerHTML = '';
+  const slots = rows.map((row) => {
+    const slot = document.createElement('section');
+    slot.innerHTML = row.items
+      ? rowsHtml([row])
+      : `<div data-loading><div class="row-head"><h2>${esc(row.title)}</h2></div><p class="row-placeholder">Loading…</p></div>`;
+    box.append(slot);
+    return slot;
+  });
+  let failure = null;
+  for (const [i, row] of rows.entries()) {
+    if (row.items) continue;
+    try {
+      const loaded = await api(`/api/discover/row?id=${encodeURIComponent(row.id)}`);
+      if (!live()) return;
+      if (loaded.items?.length) slots[i].innerHTML = rowsHtml([loaded]);
+      else slots[i].remove();
+    } catch (err) {
+      if (!live()) return;
+      if (err.code === 'unauthorized') throw err;
+      failure = err;
+      slots[i].remove();
+    }
+  }
+  if (live() && !box.children.length) {
+    box.innerHTML = failure ? `<p class="err">${esc(failure.message)}</p>` : '<p class="muted">Nothing to discover yet.</p>';
+  }
 }
 
 async function renderLists() {
@@ -307,7 +344,7 @@ function bulkButtons() {
 }
 
 async function renderAuthors(q = '') {
-  const [watches, library] = await Promise.all([api('/api/watches'), api('/api/library').catch(() => ({ owned: { creators: [], series: [] } }))]);
+  const [watches, library] = await Promise.all([api('/api/watches'), api('/api/library?owned=1').catch(() => ({ owned: { creators: [], series: [] } }))]);
   const ownedCreators = library.owned?.creators || [];
   const ownedSeries = library.owned?.series || [];
   view.innerHTML = `<h1>Creators</h1>
@@ -796,7 +833,7 @@ async function renderSettings() {
 const WIZARD_STEPS = ['Scan library', 'Creators and series', 'Add or monitor', 'Finish'];
 
 function wizardKey(kind, item, index) {
-  return item.id || `${kind}:${item.name}:${index}`;
+  return item.key ? `${kind}:${item.key}` : item.id || `${kind}:${item.name}:${index}`;
 }
 
 function wizardStepsHtml() {
@@ -813,7 +850,7 @@ function pickRow(kind, item, index) {
     : `${item.booksCount ? `${esc(item.booksCount)} issue${item.booksCount === 1 ? '' : 's'}` : ''}${item.matched ? ' · matched in catalog' : ' · from folder name'}${item.alreadyAdded ? ' · already added' : ''}`;
   const img = kind === 'creators' ? cover(item.image) : '/cover-placeholder.svg';
   const canMonitor = can('request') && (kind === 'creators' ? /^(OL\d+A|CVP\d+)$/.test(item.id || '') : /^CVV\d+$/.test(item.id || ''));
-  return `<tr>
+  return `<tr data-row="${esc(key)}">
     <td><div class="pick-name">
       <img src="${esc(img)}" alt="" onerror="this.src='/cover-placeholder.svg'">
       <div><strong>${esc(item.name)}</strong><div class="muted">${sub}</div></div>
@@ -857,14 +894,20 @@ function syncPickTable(table) {
   });
 }
 
+function bindPick(table, el) {
+  el.onchange = () => {
+    setWizardPick(el, el.checked);
+    syncPickTable(table);
+  };
+}
+
+function libHint(lib) {
+  return lib.empty ? 'No comic files are in the library folder yet. You can still finish, or add creators and series you own after a later scan.' : 'Review the folder, then scan to list creators and series already on disk.';
+}
+
 function bindWizardPicks() {
   view.querySelectorAll('[data-pick-table]').forEach((table) => {
-    table.querySelectorAll('[data-pick]').forEach((el) => {
-      el.onchange = () => {
-        setWizardPick(el, el.checked);
-        syncPickTable(table);
-      };
-    });
+    table.querySelectorAll('[data-pick]').forEach((el) => bindPick(table, el));
     table.querySelectorAll('[data-pick-all]').forEach((btn) => {
       btn.onclick = () => {
         const available = [...table.querySelectorAll(`[data-pick][data-field="${btn.dataset.pickAll}"]:not(:disabled)`)];
@@ -889,6 +932,153 @@ function selectedWizardItems() {
   };
 }
 
+let matchTimer = null;
+const matchingNow = () => wizardScan?.matching?.state === 'running';
+
+function matchLabel(m) {
+  const catalog = config.catalog || status.catalog || 'the catalog';
+  return m.total ? `Matching with ${catalog}… ${m.done} of ${m.total}` : 'Checking the library folder…';
+}
+
+function matchProgressHtml() {
+  const m = wizardScan?.matching;
+  if (!m || m.state === 'idle') return '';
+  if (m.state === 'running') {
+    return `<div class="match-progress">
+      <div class="match-text"><div>${esc(matchLabel(m))}</div>
+      <progress max="${esc(m.total || 1)}" value="${esc(m.done)}" aria-label="Matching progress"></progress></div>
+      <button type="button" class="btn secondary" id="stop-matching">Stop matching</button>
+    </div>`;
+  }
+  const resume = '<button type="button" class="btn secondary" id="resume-matching">Resume matching</button>';
+  if (m.error) return `<div class="match-progress"><div class="match-text">Matching stopped after ${esc(m.done)} of ${esc(m.total)}. ${esc(ERRORS[m.error] || m.error)}</div>${resume}</div>`;
+  if (m.state === 'cancelled') return `<div class="match-progress"><div class="match-text muted">Matching stopped after ${esc(m.done)} of ${esc(m.total)}.</div>${resume}</div>`;
+  return '';
+}
+
+function drawMatchProgress() {
+  const box = document.getElementById('match-progress');
+  if (!box) return;
+  const m = wizardScan?.matching;
+  const bar = box.querySelector('progress');
+  if (m?.state === 'running' && bar) {
+    bar.previousElementSibling.textContent = matchLabel(m);
+    bar.max = m.total || 1;
+    bar.value = m.done;
+    return;
+  }
+  box.innerHTML = matchProgressHtml();
+  const stop = document.getElementById('stop-matching');
+  if (stop) stop.onclick = () => stopMatching();
+  const resume = document.getElementById('resume-matching');
+  if (resume) resume.onclick = async () => {
+    resume.disabled = true;
+    const scan = wizardScan;
+    try {
+      const next = await api('/api/library/scan', { method: 'POST' });
+      if (scan !== wizardScan || !location.hash.startsWith('#/setup')) {
+        api('/api/library/scan', { method: 'DELETE' }).catch(() => {});
+        return;
+      }
+      scan.matching = next.matching;
+      mergeMatches(next);
+      drawMatchProgress();
+      pollMatching();
+    } catch (err) {
+      resume.disabled = false;
+      alert(err.message);
+    }
+  };
+}
+
+function mergeMatches(next) {
+  if (!next.creators) return;
+  const reshaped = ['creators', 'series'].some((kind) => {
+    const have = (wizardScan[kind] || []).filter((row) => row.key).map((row) => row.key).join('\n');
+    return have !== (next[kind] || []).map((row) => row.key).join('\n');
+  });
+  Object.assign(wizardScan, { fileCount: next.fileCount, bookCount: next.bookCount, empty: next.empty });
+  if (reshaped) {
+    for (const kind of ['creators', 'series']) {
+      const added = (wizardScan[kind] || []).filter((row) => !row.key);
+      wizardScan[kind] = [...next[kind], ...added];
+    }
+    if (wizardStep === 1 && location.hash.startsWith('#/setup')) redrawWizardTables();
+    return;
+  }
+  for (const kind of ['creators', 'series']) {
+    const byKey = new Map((next[kind] || []).map((row) => [row.key, row]));
+    const table = view.querySelector(`[data-pick-table="${kind}"]`);
+    const trs = table ? new Map([...table.querySelectorAll('tr[data-row]')].map((tr) => [tr.dataset.row, tr])) : new Map();
+    let changed = false;
+    (wizardScan[kind] || []).forEach((item, index) => {
+      const fresh = item.key && byKey.get(item.key);
+      if (!fresh || (fresh.id === item.id && fresh.matched === item.matched && fresh.name === item.name)) return;
+      Object.assign(item, fresh);
+      const key = wizardKey(kind, item, index);
+      const pick = wizardPicks[kind][key];
+      if (pick && !item.matched) pick.monitor = false;
+      const tr = trs.get(key);
+      if (!tr) return;
+      const tpl = document.createElement('tbody');
+      tpl.innerHTML = pickRow(kind, item, index);
+      const row = tpl.firstElementChild;
+      row.querySelectorAll('[data-pick]').forEach((el) => bindPick(table, el));
+      tr.replaceWith(row);
+      changed = true;
+    });
+    if (changed) syncPickTable(table);
+  }
+}
+
+function redrawWizardTables() {
+  for (const kind of ['creators', 'series']) {
+    const box = document.getElementById(`wizard-${kind}`);
+    if (box) box.innerHTML = wizardTable(kind);
+  }
+  const stats = view.querySelectorAll('.stat strong');
+  if (stats.length === 3) {
+    stats[0].textContent = wizardScan.fileCount || 0;
+    stats[1].textContent = (wizardScan.creators || []).length;
+    stats[2].textContent = (wizardScan.series || []).length;
+  }
+  bindWizardPicks();
+}
+
+function wizardTable(kind) {
+  return pickTable(kind, wizardScan[kind]) || (kind === 'creators'
+    ? '<p class="muted">No creators found. Add files to the library folder and scan again, or finish setup.</p>'
+    : '<p class="muted">No series found. Series appear when folder names or comic metadata list them.</p>');
+}
+
+function pollMatching() {
+  clearTimeout(matchTimer);
+  if (!matchingNow()) return;
+  const scan = wizardScan;
+  matchTimer = setTimeout(async () => {
+    if (scan !== wizardScan || !matchingNow()) return;
+    try {
+      const next = await api('/api/library/scan/progress');
+      if (scan !== wizardScan || !matchingNow()) return;
+      const changed = next.matching.revision !== scan.matching.revision || next.matching.state !== scan.matching.state;
+      scan.matching = next.matching;
+      if (changed) {
+        mergeMatches(next);
+        drawMatchProgress();
+      }
+    } catch { /* try again on the next tick */ }
+    pollMatching();
+  }, 1500);
+}
+
+async function stopMatching({ keepalive = false } = {}) {
+  clearTimeout(matchTimer);
+  if (!matchingNow()) return;
+  wizardScan.matching = { ...wizardScan.matching, state: 'cancelled' };
+  drawMatchProgress();
+  await api('/api/library/scan', { method: 'DELETE', keepalive }).catch(() => {});
+}
+
 async function renderLibrarySetup() {
   const lib = status.library || await api('/api/library');
   if (wizardStep === 0) {
@@ -896,29 +1086,44 @@ async function renderLibrarySetup() {
       <p class="lead">Walk through creators and series you already own. This records what is in your library, and does not request missing issues.</p>
       ${wizardStepsHtml()}
       <div class="stat-row">
-        <div class="stat"><strong>${esc(lib.fileCount || 0)}</strong><span>Files found</span></div>
-        <div class="stat"><strong>${esc(lib.bookCount || 0)}</strong><span>Issues</span></div>
+        <div class="stat"><strong id="lib-files">${lib.indexing ? '…' : esc(lib.fileCount || 0)}</strong><span>Files found</span></div>
+        <div class="stat"><strong id="lib-books">${lib.indexing ? '…' : esc(lib.bookCount || 0)}</strong><span>Issues</span></div>
         <div class="stat"><strong>${lib.wizardCompleted ? 'Finished' : 'Not finished'}</strong><span>Setup</span></div>
       </div>
       <div class="panel">
         <h2>Scan library</h2>
         <p class="muted">Comic folder: ${esc(lib.libraryDir || '')}</p>
-        <p>${lib.empty ? 'No comic files are in the library folder yet. You can still finish, or add creators and series you own after a later scan.' : 'Review the folder, then scan to list creators and series already on disk.'}</p>
+        <p id="lib-hint">${libHint(lib)}</p>
         <div class="actions">
           <button class="btn" id="scan-library">Scan library</button>
           <a class="btn secondary" href="#/">Not now</a>
         </div>
         <div id="setup-msg"></div>
       </div>`;
+    if (lib.indexing) {
+      api('/api/library').then((counts) => {
+        status.library = { ...status.library, ...counts };
+        const files = document.getElementById('lib-files');
+        if (!files) return;
+        files.textContent = counts.fileCount || 0;
+        document.getElementById('lib-books').textContent = counts.bookCount || 0;
+        document.getElementById('lib-hint').textContent = libHint(counts);
+      }).catch(() => {});
+    }
     document.getElementById('scan-library').onclick = async () => {
       const btn = document.getElementById('scan-library');
       btn.disabled = true;
       document.getElementById('setup-msg').innerHTML = '<p class="muted">Scanning library folder…</p>';
       try {
-        wizardScan = await api('/api/library/scan');
+        await stopMatching();
+        const scan = await api('/api/library/scan', { method: 'POST' });
+        wizardScan = scan;
         wizardPicks = { creators: {}, series: {} };
         wizardStep = 1;
+        status.library = { ...status.library, fileCount: scan.fileCount, bookCount: scan.bookCount, empty: scan.empty, indexing: false };
+        if (!location.hash.startsWith('#/setup')) { stopMatching(); return; }
         await renderLibrarySetup();
+        pollMatching();
       } catch (err) {
         document.getElementById('setup-msg').innerHTML = `<p class="err">${esc(err.message)}</p>`;
         btn.disabled = false;
@@ -939,10 +1144,11 @@ async function renderLibrarySetup() {
         <div class="stat"><strong>${esc((wizardScan.creators || []).length)}</strong><span>Creators</span></div>
         <div class="stat"><strong>${esc((wizardScan.series || []).length)}</strong><span>Series</span></div>
       </div>
+      <div id="match-progress" aria-live="polite"></div>
       <h2>Creators</h2>
-      ${pickTable('creators', wizardScan.creators) || '<p class="muted">No creators found. Add files to the library folder and scan again, or finish setup.</p>'}
+      <div id="wizard-creators">${wizardTable('creators')}</div>
       <h2>Series</h2>
-      ${pickTable('series', wizardScan.series) || '<p class="muted">No series found. Series appear when folder names or comic metadata list them.</p>'}
+      <div id="wizard-series">${wizardTable('series')}</div>
       <div class="panel">
         <h2>Add another creator or series you already own</h2>
         <form class="search" id="setup-search"><input id="setup-q" type="search" placeholder="Search creators or series"></form>
@@ -953,7 +1159,8 @@ async function renderLibrarySetup() {
         <button class="btn" id="setup-next">Continue</button>
       </div>`;
     bindWizardPicks();
-    document.getElementById('setup-back').onclick = () => { wizardStep = 0; renderLibrarySetup(); };
+    drawMatchProgress();
+    document.getElementById('setup-back').onclick = () => { stopMatching(); wizardStep = 0; renderLibrarySetup(); };
     document.getElementById('setup-next').onclick = () => { wizardStep = 2; renderLibrarySetup(); };
     document.getElementById('setup-search').onsubmit = async (e) => {
       e.preventDefault();
@@ -990,6 +1197,7 @@ async function renderLibrarySetup() {
     view.innerHTML = `<h1>Library setup</h1>
       <p class="lead">Confirm which creators and series to add or monitor. Adding records titles you already have.</p>
       ${wizardStepsHtml()}
+      <div id="match-progress" aria-live="polite"></div>
       <h2>Creators</h2>
       ${chosen.creators.map((a) => `<div class="list-row"><div class="list-main"><div class="title">${esc(a.name)}</div><div class="sub">${a.add ? 'Add' : ''}${a.add && a.monitor ? ' · ' : ''}${a.monitor ? 'Monitor new issues' : ''}</div></div></div>`).join('') || '<p class="muted">No creators selected.</p>'}
       <h2>Series</h2>
@@ -999,12 +1207,15 @@ async function renderLibrarySetup() {
         <button class="btn" id="setup-save">Add selected</button>
       </div>
       <div id="setup-msg"></div>`;
+    drawMatchProgress();
     document.getElementById('setup-back').onclick = () => { wizardStep = 1; renderLibrarySetup(); };
     document.getElementById('setup-save').onclick = async () => {
       const btn = document.getElementById('setup-save');
       btn.disabled = true;
       try {
-        await api('/api/library/add', { method: 'POST', body: chosen });
+        const latest = selectedWizardItems();
+        await stopMatching();
+        await api('/api/library/add', { method: 'POST', body: latest });
         wizardStep = 3;
         await renderLibrarySetup();
       } catch (err) {
@@ -1053,6 +1264,7 @@ function renderMore() {
 }
 
 async function doLogout() {
+  await stopMatching();
   await api('/api/auth/logout', { method: 'POST', body: {} });
   status.user = null;
   wizardStep = 0;
@@ -1066,6 +1278,7 @@ async function route() {
   setChrome(true);
   markNav();
   const hash = location.hash.replace(/^#/, '') || '/';
+  if (!hash.startsWith('/setup')) stopMatching();
   try {
     if (hash === '/' || hash === '') await renderDiscover();
     else if (hash.startsWith('/search')) await renderSearch(new URLSearchParams(hash.split('?')[1] || '').get('q') || document.getElementById('search-q').value);
@@ -1092,7 +1305,21 @@ async function route() {
 }
 
 async function boot() {
-  await refreshStatus();
+  try {
+    await refreshStatus();
+  } catch (err) {
+    authBox.hidden = true;
+    appBox.hidden = true;
+    bootBox.hidden = false;
+    bootBox.innerHTML = `<div class="auth-brand"><img src="/logo.svg?v=thwip7" alt="" width="52" height="52"><span>Thwiparr</span></div>
+      <p class="err">${esc(err.message || 'Thwiparr could not be reached.')}</p>
+      <button type="button" class="btn" id="boot-retry">Retry</button>`;
+    document.getElementById('boot-retry').onclick = () => {
+      bootBox.innerHTML = `<div class="auth-brand"><img src="/logo.svg?v=thwip7" alt="" width="52" height="52"><span>Thwiparr</span></div><p class="muted">Loading…</p>`;
+      boot();
+    };
+    return;
+  }
   if (status.user && status.library?.offerWizard && !status.library.wizardCompleted && !location.hash.replace(/^#\/?/, '') && sessionStorage.getItem('thwiparr.wizardSkip') !== '1') {
     location.hash = '#/setup';
   }
@@ -1106,4 +1333,5 @@ document.getElementById('search-form').onsubmit = (e) => {
 };
 document.getElementById('logout').onclick = doLogout;
 window.addEventListener('hashchange', route);
+window.addEventListener('pagehide', () => stopMatching({ keepalive: true }));
 boot();

@@ -1,15 +1,18 @@
 // Scan the comic library folder, match creators and series, and record titles the user already owns
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import { can } from './auth.mjs';
-import { getAuthor, getSeries, searchAuthors, searchSeries, validAuthorId, validSeriesId } from './catalog.mjs';
-import { parseFolderTemplate } from './naming.mjs';
+import {
+  canMatchSeries, catalogId, getAuthor, getSeries, matchAuthors, matchSeries as findSeries, validAuthorId, validSeriesId,
+} from './catalog.mjs';
+import { diskCache } from './disk-cache.mjs';
+import { libraryIndex, peekLibraryIndex, refreshLibraryIndex, stripYear } from './library-index.mjs';
 import { watchAuthor, watchSeries } from './requests.mjs';
 import { LIBRARY_DIR, save, state } from './store.mjs';
-import { cleanTitle, firstAuthor, logWarn, norm, UserError } from './util.mjs';
+import { background, logWarn, norm, UserError } from './util.mjs';
 
-const COMIC_EXT = new Set(['.cbz', '.cbr', '.cb7', '.pdf']);
-const LOOKUP_LIMIT = 40;
+const LOOKUP_LIMIT = { creators: 30, series: 40 };
+const DAY = 24 * 60 * 60e3;
+const matches = diskCache('matches', { max: 20000 });
+const STOP_CODES = new Set(['comicvine_rate_limited', 'comicvine_bad_key', 'comicvine_unreachable', 'comicvine_not_configured']);
 
 const emptyLibrary = () => ({
   wizard: { completed: false, completedAt: null, completedBy: null },
@@ -27,52 +30,6 @@ export function ensureLibraryState() {
   return state.library;
 }
 
-async function walkLibrary(dir, out = []) {
-  let entries = [];
-  try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return out; }
-  for (const e of entries) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) await walkLibrary(p, out);
-    else if (COMIC_EXT.has(path.extname(e.name).toLowerCase())) out.push(p);
-  }
-  return out;
-}
-
-async function readSidecar(filePath) {
-  try {
-    return JSON.parse(await fs.readFile(path.join(path.dirname(filePath), 'metadata.json'), 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function stripYear(name) {
-  return String(name || '').replace(/\s*[\(\[]\d{4}[\)\]]\s*$/, '').trim();
-}
-
-function templateFolders() {
-  try { return parseFolderTemplate(state.settings?.library?.folderTemplate); } catch { return ['{series}', '{title}']; }
-}
-
-function valuesFromFolders(filePath) {
-  const rel = path.relative(LIBRARY_DIR, filePath);
-  const parts = rel.split(path.sep).filter(Boolean);
-  const folders = parts.slice(0, -1);
-  const fileTitle = path.basename(filePath, path.extname(filePath));
-  const tokens = templateFolders().map((folder) => [...folder.matchAll(/\{(author|title|series|year|isbn|issue|publisher|volume)\}/g)].map((m) => m[1]));
-  const found = { author: '', title: '', series: '' };
-  tokens.forEach((names, i) => {
-    const value = folders[i] || '';
-    if (!value) return;
-    if (names.includes('author') && !found.author) found.author = value;
-    if (names.includes('series') && !found.series) found.series = value;
-    if (names.includes('title') && !found.title) found.title = value;
-  });
-  if (!found.series && folders.length >= 1) found.series = folders[0];
-  if (!found.title) found.title = folders.length >= 2 ? folders[folders.length - 1] : fileTitle;
-  return { ...found, fileTitle, path: filePath };
-}
-
 function namesClose(a, b) {
   const left = norm(stripYear(a) || a);
   const right = norm(stripYear(b) || b);
@@ -85,175 +42,274 @@ function namesClose(a, b) {
   return shorter.every((token) => longer.includes(token)) && longer.length - shorter.length <= 1;
 }
 
-function creatorNames(meta, parsed) {
-  const out = [];
-  const push = (v) => {
-    if (Array.isArray(v)) v.forEach(push);
-    else if (v) {
-      const name = firstAuthor(String(v).trim()) || String(v).trim();
-      if (name) out.push(name);
+const matchKey = (kind, name) => `${catalogId()}:${kind}:${norm(name)}`;
+const matchFresh = (hit) => Date.now() - hit.at < (hit.value ? 30 : 7) * DAY;
+
+function storedMatch(kind, name) {
+  const hit = matches.get(matchKey(kind, name));
+  return hit || null;
+}
+
+function storedById(kind, id) {
+  const prefix = `${catalogId()}:${kind}:`;
+  for (const [key, hit] of matches.entries()) if (key.startsWith(prefix) && hit.value?.id === id) return hit.value;
+  return null;
+}
+
+async function lookup(kind, name) {
+  if (kind === 'creators') {
+    const hits = await matchAuthors(name);
+    const hit = hits.find((x) => norm(x.name) === norm(name)) || hits.find((x) => namesClose(x.name, name));
+    return hit ? { id: hit.foreignId || hit.id || '', name: hit.name || name, image: hit.image || '' } : null;
+  }
+  const hits = await findSeries(name);
+  const exact = hits.filter((x) => norm(x.name) === norm(name)).sort((x, y) => (y.booksCount || 0) - (x.booksCount || 0));
+  const hit = exact[0] || hits.find((x) => namesClose(x.name, name));
+  return hit ? { id: hit.id || '', name: hit.name || name, image: '' } : null;
+}
+
+function matchable(kind) {
+  return kind === 'creators' || canMatchSeries();
+}
+
+function applyMatch(row, value) {
+  if (!value) {
+    if (row.matched) Object.assign(row, { id: '', name: row.folderName, matched: false, ...('image' in row ? { image: '' } : {}) });
+    return;
+  }
+  row.id = value.id || '';
+  row.name = value.name || row.name;
+  if ('image' in row) row.image = value.image || '';
+  row.matched = true;
+}
+
+function ownedLookup(list) {
+  const byId = new Map();
+  const byToken = new Map();
+  for (const row of list) {
+    if (row.id) byId.set(row.id, row);
+    for (const token of norm(stripYear(row.name) || row.name).split(' ')) {
+      if (!token) continue;
+      if (!byToken.has(token)) byToken.set(token, []);
+      byToken.get(token).push(row);
     }
+  }
+  return (item) => {
+    if (item.id && byId.has(item.id)) return byId.get(item.id);
+    for (const token of norm(stripYear(item.name) || item.name).split(' ')) {
+      const hit = byToken.get(token)?.find((row) => namesClose(row.name, item.name));
+      if (hit) return hit;
+    }
+    return undefined;
   };
-  push(meta?.writers);
-  push(meta?.artists);
-  push(meta?.authors);
-  if (!out.length && parsed.author) push(parsed.author);
-  return [...new Set(out)];
 }
 
-async function collectItems() {
-  const files = await walkLibrary(LIBRARY_DIR);
-  const items = [];
-  for (const file of files) {
-    const parsed = valuesFromFolders(file);
-    const meta = await readSidecar(file);
-    const title = cleanTitle(meta?.title || parsed.title || parsed.fileTitle) || parsed.fileTitle;
-    const seriesRaw = meta?.series?.title || meta?.series || parsed.series || '';
-    const seriesName = stripYear(typeof seriesRaw === 'string' ? seriesRaw : '');
-    const creators = creatorNames(meta, parsed);
-    items.push({
-      path: file,
-      title,
-      seriesName,
-      creators,
-      catalogId: meta?.catalogId || meta?.comicvineId || meta?.openLibraryId || '',
-      key: `${norm(seriesName)}::${norm(title) || title}`,
-    });
+const findOwned = (list, item) => list.find((row) => (item.id && row.id === item.id) || namesClose(row.name, item.name));
+const ownedCreator = (creator) => findOwned(ensureLibraryState().creators, creator);
+const ownedSeries = (series) => findOwned(ensureLibraryState().series, series);
+
+function groupRows(index) {
+  const groups = { creators: new Map(), series: new Map() };
+  const add = (map, key, name, item) => {
+    let group = map.get(key);
+    if (!group) map.set(key, (group = { key, name, books: new Map() }));
+    if (!group.books.has(item.key)) group.books.set(item.key, item);
+  };
+  for (const item of index.items) {
+    if (item.seriesName) add(groups.series, norm(item.seriesName), item.seriesName, item);
+    for (const name of item.creators) add(groups.creators, norm(name) || 'unknown', name, item);
   }
-  return items;
-}
-
-async function matchCreator(name) {
-  if (!name) return null;
-  try {
-    const hits = await searchAuthors(name, { limit: 8 });
-    return hits.find((hit) => norm(hit.name) === norm(name)) || hits.find((hit) => namesClose(hit.name, name)) || null;
-  } catch (e) {
-    logWarn('Library creator match:', e.code || e.message);
-    return null;
-  }
-}
-
-async function matchSeries(name) {
-  if (!name) return null;
-  try {
-    const hits = await searchSeries(name, { limit: 8 });
-    return hits.find((hit) => norm(hit.name) === norm(name) || namesClose(hit.name, name)) || null;
-  } catch (e) {
-    logWarn('Library series match:', e.code || e.message);
-    return null;
-  }
-}
-
-function ownedCreator(creator) {
-  const lib = ensureLibraryState();
-  return lib.creators.find((row) => (creator.id && row.id === creator.id) || namesClose(row.name, creator.name));
-}
-
-function ownedSeries(series) {
-  const lib = ensureLibraryState();
-  return lib.series.find((row) => (series.id && row.id === series.id) || namesClose(row.name, series.name));
-}
-
-export async function scanLibrary({ matchCatalog = true } = {}) {
-  const items = await collectItems();
-  const creatorMap = new Map();
-  const seriesMap = new Map();
-  for (const item of items) {
-    if (item.seriesName) {
-      const seriesKey = norm(item.seriesName);
-      if (!seriesMap.has(seriesKey)) {
-        seriesMap.set(seriesKey, { name: item.seriesName, books: [] });
-      }
-      seriesMap.get(seriesKey).books.push(item);
-    }
-    for (const name of item.creators) {
-      const key = norm(name) || 'unknown';
-      if (!creatorMap.has(key)) creatorMap.set(key, { name, books: [] });
-      creatorMap.get(key).books.push(item);
-    }
-  }
-
-  const creators = [];
-  let lookups = 0;
-  for (const group of creatorMap.values()) {
-    const unique = [...new Map(group.books.map((b) => [b.key, b])).values()];
+  const rows = (kind) => [...groups[kind].values()].map((group) => {
+    const books = [...group.books.values()];
     const row = {
+      key: group.key,
+      folderName: group.name,
       id: '',
       name: group.name,
-      booksCount: unique.length,
-      books: unique.map((b) => ({ title: b.title, catalogId: b.catalogId })),
-      image: '',
+      booksCount: books.length,
+      ...(kind === 'creators' ? { image: '' } : {}),
       matched: false,
       alreadyAdded: false,
     };
-    if (matchCatalog && lookups < LOOKUP_LIMIT) {
-      lookups += 1;
-      const hit = await matchCreator(group.name);
-      if (hit) {
-        row.id = hit.foreignId || hit.id || '';
-        row.name = hit.name || row.name;
-        row.image = hit.image || '';
-        row.matched = true;
-      }
-    }
-    row.alreadyAdded = !!ownedCreator(row);
-    creators.push(row);
-  }
+    return row;
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  return { creators: rows('creators'), series: rows('series') };
+}
 
-  const series = [];
-  for (const group of seriesMap.values()) {
-    const unique = [...new Map(group.books.map((b) => [b.key, b])).values()];
-    const row = {
-      id: '',
-      name: group.name,
-      booksCount: unique.length,
-      books: unique.map((b) => ({ title: b.title })),
-      matched: false,
-      alreadyAdded: false,
-    };
-    if (matchCatalog && lookups < LOOKUP_LIMIT) {
-      lookups += 1;
-      const hit = await matchSeries(group.name);
-      if (hit) {
-        row.id = hit.id || '';
-        row.name = hit.name || row.name;
-        row.matched = true;
-      }
-    }
-    row.alreadyAdded = !!ownedSeries(row);
-    series.push(row);
-  }
+function markOwned(kind, row) {
+  row.alreadyAdded = !!(kind === 'creators' ? ownedCreator(row) : ownedSeries(row));
+}
 
-  creators.sort((a, b) => a.name.localeCompare(b.name));
-  series.sort((a, b) => a.name.localeCompare(b.name));
+function scanResult(index, rows, matching) {
   const lib = ensureLibraryState();
   return {
     libraryDir: LIBRARY_DIR,
-    fileCount: items.length,
-    bookCount: new Set(items.map((i) => i.key)).size,
-    empty: items.length === 0,
+    fileCount: index.fileCount,
+    bookCount: index.bookCount,
+    empty: index.fileCount === 0,
     wizardCompleted: !!lib.wizard.completed,
-    offerWizard: items.length === 0 || !lib.wizard.completed,
-    creators,
-    series,
+    offerWizard: index.fileCount === 0 || !lib.wizard.completed,
+    creators: rows.creators,
+    series: rows.series,
     ownedCreators: lib.creators,
     ownedSeries: lib.series,
+    matching,
   };
 }
 
-export async function libraryStatus() {
-  const scan = await scanLibrary({ matchCatalog: false });
+const idle = () => ({ state: 'idle', revision: 0, done: 0, total: 0, error: null });
+
+function applyStored(rows, useMatches = true) {
+  const lib = ensureLibraryState();
+  for (const kind of ['creators', 'series']) {
+    const owned = ownedLookup(lib[kind]);
+    for (const row of rows[kind]) {
+      if (useMatches && matchable(kind)) applyMatch(row, storedMatch(kind, row.folderName)?.value);
+      row.alreadyAdded = !!owned(row);
+    }
+  }
+}
+
+function pendingLookups(rows, limit = Infinity) {
+  const todo = [];
+  for (const kind of ['creators', 'series']) {
+    if (!matchable(kind)) continue;
+    const missing = [];
+    const stale = [];
+    for (const row of rows[kind]) {
+      const hit = storedMatch(kind, row.folderName);
+      if (!hit) missing.push({ kind, row });
+      else if (!matchFresh(hit)) stale.push({ kind, row });
+    }
+    todo.push(...[...missing, ...stale].slice(0, LOOKUP_LIMIT[kind]));
+  }
+  return todo.slice(0, limit);
+}
+
+async function runLookups(todo, matching, signal) {
+  for (const { kind, row } of todo) {
+    if (signal?.aborted) break;
+    try {
+      const value = await matches.fill(matchKey(kind, row.folderName), () => lookup(kind, row.folderName));
+      applyMatch(row, value);
+      markOwned(kind, row);
+    } catch (e) {
+      if (e.code === 'cancelled' || signal?.aborted) break;
+      logWarn(`Library ${kind === 'creators' ? 'creator' : 'series'} match:`, e.code || e.message);
+      if (STOP_CODES.has(e.code)) {
+        matching.error = e.code;
+        break;
+      }
+    }
+    matching.done += 1;
+    matching.revision += 1;
+  }
+  matching.state = signal?.aborted ? 'cancelled' : 'done';
+}
+
+export async function scanLibrary({ matchCatalog = true } = {}) {
+  const [index] = await Promise.all([refreshLibraryIndex(), matches.load()]);
+  const rows = groupRows(index);
+  const matching = idle();
+  if (matchCatalog) {
+    applyStored(rows);
+    const todo = pendingLookups(rows, 40);
+    Object.assign(matching, { state: 'running', total: todo.length });
+    await runLookups(todo, matching);
+  } else {
+    applyStored(rows, false);
+  }
+  return scanResult(index, rows, matching);
+}
+
+let job = null;
+let starting = null;
+
+function jobView() {
+  if (!job) return { matching: idle() };
+  return scanResult(job.index, job.rows, { ...job.matching });
+}
+
+function planJob(current, index) {
+  current.index = index;
+  current.rows = groupRows(index);
+  applyStored(current.rows);
+  const todo = pendingLookups(current.rows);
+  current.matching.total = todo.length;
+  return todo;
+}
+
+export function startScan() {
+  if (job?.matching.state === 'running') return Promise.resolve(jobView());
+  starting ||= (async () => {
+    try {
+      const [index] = await Promise.all([libraryIndex(), matches.load()]);
+      const controller = new AbortController();
+      const matching = { state: 'running', revision: 0, done: 0, total: 0, error: null };
+      const current = { matching, controller };
+      const todo = planJob(current, index);
+      const stale = Date.now() - index.at > 30e3;
+      job = current;
+      if (!todo.length && !stale) {
+        matching.state = 'done';
+        return jobView();
+      }
+      current.finished = background(async () => {
+        let work = todo;
+        if (stale) {
+          const fresh = await refreshLibraryIndex();
+          if (controller.signal.aborted) return;
+          work = planJob(current, fresh);
+          matching.revision += 1;
+        }
+        await runLookups(work, matching, controller.signal);
+        matching.revision += 1;
+      }, { signal: controller.signal })
+        .catch((e) => Object.assign(matching, { state: 'done', error: e.code || 'library_scan_failed' }));
+      return jobView();
+    } finally {
+      starting = null;
+    }
+  })();
+  return starting;
+}
+
+export const scanProgress = () => jobView();
+
+export async function cancelScan() {
+  if (starting) await starting.catch(() => {});
+  if (job?.matching.state === 'running') {
+    job.matching.state = 'cancelled';
+    job.matching.revision += 1;
+    job.controller.abort();
+  }
+  return { matching: job ? { ...job.matching } : idle() };
+}
+
+export const scanFinished = () => job?.finished || Promise.resolve();
+
+function statusOf(index) {
+  const lib = ensureLibraryState();
+  const wizardCompleted = !!lib.wizard.completed;
   return {
-    libraryDir: scan.libraryDir,
-    fileCount: scan.fileCount,
-    bookCount: scan.bookCount,
-    empty: scan.empty,
-    wizardCompleted: scan.wizardCompleted,
-    offerWizard: scan.offerWizard,
-    ownedCreatorCount: scan.ownedCreators.length,
-    ownedSeriesCount: scan.ownedSeries.length,
+    libraryDir: LIBRARY_DIR,
+    fileCount: index ? index.fileCount : null,
+    bookCount: index ? index.bookCount : null,
+    empty: index ? index.fileCount === 0 : null,
+    indexing: !index,
+    wizardCompleted,
+    offerWizard: index ? index.fileCount === 0 || !wizardCompleted : !wizardCompleted,
+    ownedCreatorCount: lib.creators.length,
+    ownedSeriesCount: lib.series.length,
   };
+}
+
+export function libraryStatus() {
+  return statusOf(peekLibraryIndex());
+}
+
+export async function libraryCounts() {
+  return statusOf(await libraryIndex());
 }
 
 function publicOwnedCreator(row) {
@@ -285,22 +341,59 @@ export function ownedLibrary() {
   };
 }
 
+const later = [];
+let laterRunning = null;
+
+function matchLater(kind, row) {
+  if (!matchable(kind) || later.length >= LOOKUP_LIMIT[kind]) return;
+  later.push({ kind, row });
+  laterRunning ||= background(async () => {
+    while (later.length) {
+      const next = later.shift();
+      if (next.row.id) continue;
+      try {
+        const hit = storedMatch(next.kind, next.row.name);
+        const value = hit ? hit.value : await matches.fill(matchKey(next.kind, next.row.name), () => lookup(next.kind, next.row.name));
+        if (value?.id && !next.row.id) {
+          next.row.id = value.id;
+          next.row.name = value.name || next.row.name;
+          await save.library();
+        }
+      } catch (e) {
+        if (STOP_CODES.has(e.code)) {
+          later.length = 0;
+          break;
+        }
+      }
+    }
+  }).finally(() => { laterRunning = null; });
+}
+
+async function resolveOwned(kind, item) {
+  const valid = kind === 'creators' ? validAuthorId : validSeriesId;
+  let id = valid(item.id) ? String(item.id) : '';
+  let name = String(item.name || '').trim();
+  const source = String(item.folderName || name).trim();
+  const hit = source ? storedMatch(kind, source) : null;
+  if (id) {
+    const known = hit?.value?.id === id ? hit.value : storedById(kind, id);
+    if (known) name = known.name || name;
+    else if (!name) {
+      const found = kind === 'creators' ? await getAuthor(id) : await getSeries(id);
+      name = found.name || name;
+    }
+    return { id, name, pending: false };
+  }
+  if (hit) {
+    if (hit.value) ({ id, name } = { id: hit.value.id || '', name: hit.value.name || name });
+    return { id, name, pending: false };
+  }
+  return { id: '', name, pending: true };
+}
+
 async function recordCreator(user, item) {
   const lib = ensureLibraryState();
-  let id = String(item.id || '');
-  let name = String(item.name || '').trim();
-  if (id && validAuthorId(id)) {
-    try {
-      const author = await getAuthor(id);
-      name = author.name || name;
-    } catch { /* keep the scanned name */ }
-  } else if (name) {
-    const hit = await matchCreator(name);
-    if (hit) {
-      id = hit.foreignId || hit.id || '';
-      name = hit.name || name;
-    }
-  }
+  const { id, name, pending } = await resolveOwned('creators', item);
   if (!name) throw new UserError('invalid_author');
   const existing = ownedCreator({ id, name });
   const row = existing || { id, name, booksCount: 0, addedAt: new Date().toISOString(), addedBy: user.id };
@@ -308,28 +401,16 @@ async function recordCreator(user, item) {
   row.name = name;
   row.booksCount = Number(item.booksCount) || row.booksCount || 0;
   if (!existing) lib.creators.push(row);
+  if (pending && !row.id) matchLater('creators', row);
   if (item.monitor && id && validAuthorId(id) && can(user, 'request')) {
-    await watchAuthor(user, await getAuthor(id));
+    await watchAuthor(user, { foreignId: id, name });
   }
   return publicOwnedCreator(row);
 }
 
 async function recordSeries(user, item) {
   const lib = ensureLibraryState();
-  let id = String(item.id || '');
-  let name = String(item.name || '').trim();
-  if (id && validSeriesId(id)) {
-    try {
-      const series = await getSeries(id);
-      name = series.name || name;
-    } catch { /* keep the scanned name */ }
-  } else if (name) {
-    const hit = await matchSeries(name);
-    if (hit) {
-      id = hit.id || '';
-      name = hit.name || name;
-    }
-  }
+  const { id, name, pending } = await resolveOwned('series', item);
   if (!name) throw new UserError('invalid_series');
   const existing = ownedSeries({ id, name });
   const row = existing || { id, name, booksCount: 0, addedAt: new Date().toISOString(), addedBy: user.id };
@@ -337,14 +418,16 @@ async function recordSeries(user, item) {
   row.name = name;
   row.booksCount = Number(item.booksCount) || row.booksCount || 0;
   if (!existing) lib.series.push(row);
+  if (pending && !row.id) matchLater('series', row);
   if (item.monitor && id && validSeriesId(id) && can(user, 'request')) {
-    await watchSeries(user, await getSeries(id));
+    await watchSeries(user, { id, name });
   }
   return publicOwnedSeries(row);
 }
 
 export async function addOwned(user, body = {}) {
   ensureLibraryState();
+  await matches.load();
   const addedCreators = [];
   const addedSeries = [];
   for (const item of body.creators || []) {
