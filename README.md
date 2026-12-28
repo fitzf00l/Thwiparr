@@ -54,6 +54,8 @@ Put downloads and the library on the same disk so torrents can be hardlinked.
 
 Comic indexer categories are `7030` and `7000`. Add the broader Books category if a search finds nothing.
 
+Discover rows, the library index, and wizard matches are cached in `DATA_DIR/cache` and refreshed in the background. Deleting that folder only makes Thwiparr fetch them again.
+
 ## Legal
 
 Thwiparr is a search and automation tool. It does not host, index, or provide any content. You are responsible for complying with the laws of your country and the terms of the services you connect. Comic Vine, Open Library, Mylar, Issuarr, and Prowlarr are separate projects. Thwiparr is not affiliated with them. Leafarr is the ebook and audiobook counterpart.

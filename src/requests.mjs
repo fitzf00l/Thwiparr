@@ -2,7 +2,7 @@
 import fs from 'node:fs/promises';
 import fss from 'node:fs';
 import path from 'node:path';
-import { applyEdition, authorBooks, getBook, seriesBooks } from './catalog.mjs';
+import { applyEdition, authorBookIds, authorBooks, getBook, seriesBooks } from './catalog.mjs';
 import { backendEnabled, comicsBackend, fulfillInManager, managerAvailability, managerIssueState } from './mylar.mjs';
 import { clientStatus, startClientDownload } from './downloads.mjs';
 import { findReleases } from './indexers.mjs';
@@ -10,7 +10,8 @@ import { currentTemplate, folderParts, libraryPath } from './naming.mjs';
 import { notify } from './notify.mjs';
 import { LIBRARY_DIR, mediaOf, save, state } from './store.mjs';
 import { can } from './auth.mjs';
-import { cleanTitle, firstAuthor, log, logWarn, norm, randomId, safeName, UserError } from './util.mjs';
+import { libraryIndex, refreshLibraryIndex } from './library-index.mjs';
+import { background, cleanTitle, log, logWarn, randomId, safeName, UserError } from './util.mjs';
 
 export const ACTIVE = ['downloading', 'processing'];
 const COMIC_EXT = new Set(['.cbz', '.cbr', '.cb7', '.pdf']);
@@ -33,62 +34,17 @@ export function publicRequest(r) {
   };
 }
 
-async function walkLibrary(dir, exts, out = []) {
-  let entries = [];
-  try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return out; }
-  for (const e of entries) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) await walkLibrary(p, exts, out);
-    else if (exts.has(path.extname(e.name).toLowerCase())) out.push(p);
-  }
-  return out;
-}
-
-function itemFromPath(root, p) {
-  const rel = path.relative(root, p);
-  const parts = rel.split(path.sep);
-  const fileTitle = path.basename(p, path.extname(p));
-  const series = parts.length >= 2 ? parts[0] : '';
-  return {
-    path: p,
-    key: norm(cleanTitle(String(fileTitle).replace(/\s*\(\d{4}\)\s*$/, ''))),
-    series: norm(series),
-    author: norm(firstAuthor(series)),
-    title: fileTitle,
-    authorName: series,
-    mediaType: 'comic',
-  };
-}
-
-let libraryCache = { at: 0, comic: [] };
-async function libraryItems() {
-  if (Date.now() - libraryCache.at < 30e3) return libraryCache;
-  const files = await walkLibrary(LIBRARY_DIR, COMIC_EXT);
-  libraryCache = { at: Date.now(), comic: files.map((p) => itemFromPath(LIBRARY_DIR, p)) };
-  return libraryCache;
-}
-
-function inLibrary(items, book) {
-  const key = norm(cleanTitle(book.title));
-  const series = norm(book.series?.title || '');
-  return items.some((i) => {
-    const titleHit = i.key === key || i.key.includes(key) || key.includes(i.key);
-    if (!titleHit) return false;
-    if (series && i.series && series !== i.series && !i.series.includes(series) && !series.includes(i.series)) return false;
-    return true;
-  });
-}
-
-function requestStatus(bookId) {
-  const req = state.requests.find((r) => sameMedia(r, bookId) && r.status !== 'declined');
+function requestStatus(req) {
   if (!req) return null;
   return { state: req.status, progress: req.progress || 0, requestId: req.id };
 }
 
 export async function statusResolver() {
-  const items = await libraryItems();
+  const index = await libraryIndex();
+  const byBook = new Map();
+  for (const r of state.requests) if (r.status !== 'declined' && !byBook.has(r.bookId)) byBook.set(r.bookId, r);
   return (book) => {
-    const comic = inLibrary(items.comic, book) ? { state: 'available' } : requestStatus(book.id);
+    const comic = index.has(book) ? { state: 'available' } : requestStatus(byBook.get(book.id));
     if (!comic) return null;
     return {
       state: comic.state,
@@ -196,17 +152,17 @@ async function knownIssues(watch) {
 export async function watchAuthor(user, author) {
   if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
   const existing = state.watches.find((w) => w.authorId === author.foreignId && w.requestedBy === user.id);
-  const books = await authorBooks(author.foreignId, { limit: 200 });
+  const ids = await authorBookIds(author.foreignId, { limit: 200 });
   if (existing) {
     existing.authorName = author.name;
-    existing.knownBookIds = [...new Set([...(existing.knownBookIds || []), ...books.map((b) => b.id)])];
+    existing.knownBookIds = [...new Set([...(existing.knownBookIds || []), ...ids])];
     existing.updatedAt = new Date().toISOString();
     await save.watches();
     return publicWatch(existing);
   }
   const watch = {
     id: randomId(5), kind: 'creator', authorId: author.foreignId, authorName: author.name,
-    requestedBy: user.id, createdAt: new Date().toISOString(), knownBookIds: books.map((b) => b.id), lastCheck: Date.now(),
+    requestedBy: user.id, createdAt: new Date().toISOString(), knownBookIds: ids, lastCheck: Date.now(),
   };
   state.watches.push(watch);
   await save.watches();
@@ -252,7 +208,7 @@ export async function pollWatches() {
       if (!user || !can(user, 'request')) continue;
       const label = watch.seriesName || watch.authorName;
       try {
-        const books = await knownIssues(watch);
+        const books = await background(() => knownIssues(watch));
         const known = new Set(watch.knownBookIds || []);
         const fresh = books.filter((b) => !known.has(b.id));
         if (fresh.length) {
@@ -481,7 +437,7 @@ async function importDownload(req, src, keep) {
   const destDir = libraryPath(LIBRARY_DIR, folderParts(currentTemplate(state.settings), req.book));
   const user = state.users.find((u) => u.id === req.requestedBy);
   await writeSidecar(destDir, req.book, user);
-  libraryCache.at = 0;
+  await refreshLibraryIndex();
   touch(req, { status: 'available', path: dest, message: null });
   await save.requests();
   await notify('available', { title: req.book.title, body: `${req.book.title} is ready to read`, cover: req.book.cover });
@@ -496,7 +452,7 @@ export async function poll() {
     try {
       const st = await managerIssueState(tracked.issueId, tracked.app);
       if (st.state === 'available') {
-        libraryCache.at = 0;
+        await refreshLibraryIndex();
         touch(req, { status: 'available', progress: 100, message: null, release: st.release || req.release || null });
         await save.requests();
         await notify('available', { title: req.book.title, body: `${req.book.title} is ready to read`, cover: req.book.cover });
