@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { can, createLocalUser, endSessionsOf, login, logout, publicUser, sessionUser, setupOwner, setupRequired } from './src/auth.mjs';
 import {
   applyEdition, authorBooks, catalogName, GENRES, getAuthor, getSeries, searchAuthors, searchCatalog,
-  searchSeries, seriesBooks, subjectBooks, validAuthorId, validBookId, validSeriesId,
+  parseDiscoverFilters, searchSeries, seriesBooks, subjectBooks, validAuthorId, validBookId, validSeriesId,
 } from './src/catalog.mjs';
 import { backendEnabled, comicsBackend, managerAvailability, testIssuarr, testMylar } from './src/mylar.mjs';
 import { testComicvine } from './src/comicvine.mjs';
@@ -313,10 +313,11 @@ route('POST', '/api/library/wizard', USER, async ({ user, body }) => {
   return finishWizard(user);
 });
 const hideOwned = (url) => url.searchParams.get('hideOwned') === '1';
+const discoverFilters = (url) => parseDiscoverFilters(url.searchParams);
 const annotateRow = async (row) => (row.items ? { ...row, items: await annotate(row.items) } : row);
-route('GET', '/api/discover', USER, async ({ url }) => Promise.all((await discoverAll({ hideOwned: hideOwned(url) })).map(annotateRow)));
-route('GET', '/api/discover/rows', USER, async ({ url }) => Promise.all((await discoverRowList({ hideOwned: hideOwned(url) })).map(annotateRow)));
-route('GET', '/api/discover/row', USER, async ({ url }) => annotateRow(await discoverOne(url.searchParams.get('id') || '', { hideOwned: hideOwned(url) })));
+route('GET', '/api/discover', USER, async ({ url }) => Promise.all((await discoverAll({ hideOwned: hideOwned(url), filters: discoverFilters(url) })).map(annotateRow)));
+route('GET', '/api/discover/rows', USER, async ({ url }) => Promise.all((await discoverRowList({ hideOwned: hideOwned(url), filters: discoverFilters(url) })).map(annotateRow)));
+route('GET', '/api/discover/row', USER, async ({ url }) => annotateRow(await discoverOne(url.searchParams.get('id') || '', { hideOwned: hideOwned(url), filters: discoverFilters(url) })));
 route('GET', '/api/lists', USER, async () => {
   const rows = await discoverAll({ genres: [] });
   return Promise.all(rows.filter((r) => r.id === 'recent' || r.id === 'comics').map(annotateRow));

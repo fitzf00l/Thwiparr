@@ -5,6 +5,7 @@ Request comics. Thwiparr is the comics counterpart of [Leafarr](https://github.c
 ## What it does
 
 - Discover and search Comic Vine: covers, series, issues, publishers, writers, and artists
+- Discover filters for date range, publisher, and genre
 - Open Library remains available when Comic Vine is not configured
 - Connect to Mylar or Issuarr so approved comic requests are monitored and searched there
 - Request a single issue, every issue in a series, or issues by a creator

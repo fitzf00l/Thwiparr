@@ -265,15 +265,90 @@ function bindSetupBanner() {
   };
 }
 
+const DISCOVER_FILTERS_KEY = 'thwiparr.discoverFilters';
+let discoverFilters = loadDiscoverFilters();
+let discoverGenres = [];
+
+function loadDiscoverFilters() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(DISCOVER_FILTERS_KEY) || '{}');
+    return {
+      from: String(saved.from || ''),
+      to: String(saved.to || ''),
+      publisher: String(saved.publisher || ''),
+      genre: String(saved.genre || ''),
+    };
+  } catch {
+    return { from: '', to: '', publisher: '', genre: '' };
+  }
+}
+
+function saveDiscoverFilters() {
+  localStorage.setItem(DISCOVER_FILTERS_KEY, JSON.stringify(discoverFilters));
+}
+
+function discoverFiltersActive() {
+  return !!(discoverFilters.from || discoverFilters.to || discoverFilters.publisher || discoverFilters.genre);
+}
+
+function discoverQuery(extra = {}) {
+  const params = new URLSearchParams();
+  if (discoverFilters.from) params.set('from', discoverFilters.from);
+  if (discoverFilters.to) params.set('to', discoverFilters.to);
+  if (discoverFilters.publisher) params.set('publisher', discoverFilters.publisher);
+  if (discoverFilters.genre) params.set('genre', discoverFilters.genre);
+  for (const [key, value] of Object.entries(extra)) if (value) params.set(key, value);
+  const query = params.toString();
+  return query ? `?${query}` : '';
+}
+
+function discoverFiltersHtml() {
+  const genres = discoverGenres.length ? discoverGenres : (config.genres || []).map((id) => ({ id, name: String(id).replace(/_/g, ' ') }));
+  return `<form class="discover-filters" id="discover-filters">
+    <label>From<input name="from" type="date" value="${esc(discoverFilters.from)}"></label>
+    <label>To<input name="to" type="date" value="${esc(discoverFilters.to)}"></label>
+    <label>Publisher<input name="publisher" type="text" value="${esc(discoverFilters.publisher)}" placeholder="Any publisher" autocomplete="off"></label>
+    <label>Genre<select name="genre"><option value="">Any genre</option>${genres.map((g) => `<option value="${esc(g.id)}" ${discoverFilters.genre === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select></label>
+    <button type="button" class="btn secondary" id="discover-clear">Clear</button>
+  </form>`;
+}
+
+function readDiscoverFilters(form) {
+  const data = new FormData(form);
+  discoverFilters = {
+    from: String(data.get('from') || ''),
+    to: String(data.get('to') || ''),
+    publisher: String(data.get('publisher') || '').trim(),
+    genre: String(data.get('genre') || ''),
+  };
+  saveDiscoverFilters();
+}
+
+function bindDiscoverFilters() {
+  const form = document.getElementById('discover-filters');
+  if (!form) return;
+  const apply = () => { readDiscoverFilters(form); renderDiscover(); };
+  form.onchange = apply;
+  form.onsubmit = (e) => { e.preventDefault(); apply(); };
+  document.getElementById('discover-clear').onclick = () => {
+    discoverFilters = { from: '', to: '', publisher: '', genre: '' };
+    saveDiscoverFilters();
+    renderDiscover();
+  };
+}
+
 let discoverRun = 0;
 async function renderDiscover() {
   const run = ++discoverRun;
   const banner = sessionStorage.getItem('thwiparr.wizardSkip') === '1' ? '' : setupBanner();
-  view.innerHTML = `${banner}<div id="discover-rows"><p class="muted">Loading catalog…</p></div>`;
+  if (!discoverGenres.length) discoverGenres = await api('/api/genres').catch(() => []);
+  if (run !== discoverRun) return;
+  view.innerHTML = `${banner}${discoverFiltersHtml()}<div id="discover-rows"><p class="muted">Loading catalog…</p></div>`;
   bindSetupBanner();
+  bindDiscoverFilters();
   const box = document.getElementById('discover-rows');
   const live = () => run === discoverRun && box.isConnected;
-  const rows = await api('/api/discover/rows');
+  const rows = await api(`/api/discover/rows${discoverQuery()}`);
   if (!live()) return;
   box.innerHTML = '';
   const slots = rows.map((row) => {
@@ -288,7 +363,7 @@ async function renderDiscover() {
   for (const [i, row] of rows.entries()) {
     if (row.items) continue;
     try {
-      const loaded = await api(`/api/discover/row?id=${encodeURIComponent(row.id)}`);
+      const loaded = await api(`/api/discover/row${discoverQuery({ id: row.id })}`);
       if (!live()) return;
       if (loaded.items?.length) slots[i].innerHTML = rowsHtml([loaded]);
       else slots[i].remove();
@@ -300,7 +375,9 @@ async function renderDiscover() {
     }
   }
   if (live() && !box.children.length) {
-    box.innerHTML = failure ? `<p class="err">${esc(failure.message)}</p>` : '<p class="muted">Nothing to discover yet.</p>';
+    box.innerHTML = failure
+      ? `<p class="err">${esc(failure.message)}</p>`
+      : `<p class="muted">${discoverFiltersActive() ? 'No comics match these filters.' : 'Nothing to discover yet.'}</p>`;
   }
 }
 
