@@ -175,6 +175,7 @@ export function fromIssue(issue, extra = {}) {
     artistIds: roles.artistIds,
     cover: coverOf(issue.image) || coverOf(volume.image),
     year: yearOf(issue.cover_date || issue.store_date) || extra.year || null,
+    coverDate: issue.cover_date || issue.store_date || '',
     isbn: extra.isbn || '',
     languages: [],
     series,
@@ -225,33 +226,71 @@ export async function searchCatalog(q, { limit = 24 } = {}) {
   });
 }
 
-export async function trendingBooks({ limit = 18 } = {}) {
-  return cached(`cv:recent:${limit}`, 30 * 60e3, async () => {
-    const data = await cv('/issues/', {
-      sort: 'cover_date:desc',
-      limit: Math.min(100, limit),
-      field_list: 'id,name,issue_number,image,volume,cover_date',
-    });
-    return (data.results || []).filter((row) => row?.id).slice(0, limit).map((row) => fromIssue(row));
+const dateFilterOf = (filters = {}) => {
+  if (!filters.from && !filters.to) return '';
+  return `cover_date:${filters.from || '1900-01-01'}|${filters.to || '2100-12-31'}`;
+};
+const publisherMatch = (name, want) => String(name || '').toLowerCase().includes(String(want || '').toLowerCase());
+
+async function withVolumePublishers(items) {
+  const ids = [...new Set(items.map((item) => Number(String(item.series?.id || '').replace(/^CVV/i, ''))).filter(Boolean))];
+  if (!ids.length) return items;
+  const data = await cv('/volumes/', {
+    filter: `id:${ids.join('|')}`,
+    limit: Math.min(100, ids.length),
+    field_list: 'id,publisher',
+  });
+  const publishers = new Map((data.results || []).map((volume) => [Number(volume.id), volume.publisher?.name || '']));
+  return items.map((item) => {
+    const id = Number(String(item.series?.id || '').replace(/^CVV/i, ''));
+    return { ...item, publisher: item.publisher || publishers.get(id) || '' };
   });
 }
 
-export async function subjectBooks(subject, { limit = 18 } = {}) {
+export async function trendingBooks({ limit = 18, filters } = {}) {
+  const parsed = filters || {};
+  const dateFilter = dateFilterOf(parsed);
+  const wide = !!parsed.publisher;
+  const fetchLimit = Math.min(100, wide ? Math.max(limit, 50) : limit);
+  return cached(`cv:recent:${limit}:${dateFilter}:${parsed.publisher || ''}`, 30 * 60e3, async () => {
+    const params = {
+      sort: 'cover_date:desc',
+      limit: fetchLimit,
+      field_list: 'id,name,issue_number,image,volume,cover_date',
+    };
+    if (dateFilter) params.filter = dateFilter;
+    const data = await cv('/issues/', params);
+    let items = (data.results || []).filter((row) => row?.id).map((row) => fromIssue(row));
+    if (parsed.publisher) {
+      items = await withVolumePublishers(items);
+      items = items.filter((item) => publisherMatch(item.publisher, parsed.publisher));
+    }
+    return items.slice(0, limit);
+  });
+}
+
+export async function subjectBooks(subject, { limit = 18, filters } = {}) {
   const meta = GENRES.find((g) => g.id === subject) || { id: subject, query: String(subject || '').replace(/_/g, ' ') };
   const query = meta.query || meta.id;
   if (!query) return [];
-  return cached(`cv:subject:${query}:${limit}`, 30 * 60e3, async () => {
+  const parsed = filters || {};
+  const dateFilter = dateFilterOf(parsed);
+  const publisher = parsed.publisher || '';
+  return cached(`cv:subject:${query}:${limit}:${dateFilter}:${publisher}`, 30 * 60e3, async () => {
+    const searchLimit = publisher ? 20 : Math.min(6, Math.ceil(limit / 4) + 1);
     const data = await cv('/search/', {
-      query, resources: 'volume', limit: Math.min(6, Math.ceil(limit / 4) + 1),
+      query, resources: 'volume', limit: searchLimit,
       field_list: 'id,name,image,start_year,publisher,count_of_issues',
     });
-    const volumes = (data.results || []).filter((v) => v?.id && v.count_of_issues !== 0);
+    let volumes = (data.results || []).filter((v) => v?.id && v.count_of_issues !== 0);
+    if (publisher) volumes = volumes.filter((volume) => publisherMatch(volume.publisher?.name, publisher));
     const items = [];
     for (const volume of volumes.slice(0, 6)) {
       const want = Math.min(4, limit - items.length);
+      const filter = [`volume:${volume.id}`, dateFilter].filter(Boolean).join(',');
       const issues = await cv('/issues/', {
-        filter: `volume:${volume.id}`,
-        sort: 'issue_number:asc',
+        filter,
+        sort: dateFilter ? 'cover_date:desc' : 'issue_number:asc',
         limit: want,
         field_list: ISSUE_FIELDS,
       }).catch((e) => {

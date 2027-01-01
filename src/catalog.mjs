@@ -13,11 +13,87 @@ export const catalogId = () => (comicvine.comicvineEnabled()
   ? `cv-${crypto.createHash('sha256').update(String(state.settings.comicvine.apiKey).trim()).digest('hex').slice(0, 10)}`
   : 'ol');
 
+const DATE_BOUND = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/;
+const readFilter = (input, key) => (input && typeof input.get === 'function' ? input.get(key) : input?.[key]);
+
+function normalizeBound(value, edge) {
+  const match = String(value || '').trim().match(DATE_BOUND);
+  if (!match) return '';
+  const year = match[1];
+  if (!match[2]) return edge === 'start' ? `${year}-01-01` : `${year}-12-31`;
+  const month = match[2];
+  if (!match[3]) {
+    if (edge === 'start') return `${year}-${month}-01`;
+    const last = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
+    return `${year}-${month}-${String(last).padStart(2, '0')}`;
+  }
+  return `${year}-${month}-${match[3]}`;
+}
+
+export function parseDiscoverFilters(input = {}) {
+  let from = normalizeBound(readFilter(input, 'from') || readFilter(input, 'yearFrom'), 'start');
+  let to = normalizeBound(readFilter(input, 'to') || readFilter(input, 'yearTo'), 'end');
+  if (from && to && from > to) [from, to] = [to, from];
+  return {
+    from,
+    to,
+    publisher: String(readFilter(input, 'publisher') || '').trim().slice(0, 80),
+    genre: String(readFilter(input, 'genre') || '').trim().toLowerCase().replace(/\s+/g, '_').slice(0, 60),
+  };
+}
+
+export function discoverFiltersActive(filters = {}) {
+  return !!(filters.from || filters.to || filters.publisher || filters.genre);
+}
+
+export function discoverFilterKey(filters = {}) {
+  if (!discoverFiltersActive(filters)) return '';
+  return [filters.from || '', filters.to || '', String(filters.publisher || '').toLowerCase(), filters.genre || ''].join('|');
+}
+
+function itemDateBounds(item) {
+  const cover = String(item?.coverDate || '').slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cover)) return { start: cover, end: cover };
+  const year = String(item?.year || '').match(/\d{4}/)?.[0];
+  return year ? { start: `${year}-01-01`, end: `${year}-12-31` } : null;
+}
+
+function itemPublishers(item) {
+  return [item?.publisher, ...(item?.publishers || [])].map((name) => String(name || '').trim()).filter(Boolean);
+}
+
+function itemMatchesGenre(item, genre, rowId) {
+  if (!genre) return true;
+  if (rowId && rowId === genre) return true;
+  const want = genre.replace(/_/g, ' ');
+  const labels = [...(item?.subjects || []), item?.genre].map((label) => String(label || '').toLowerCase()).filter(Boolean);
+  if (!labels.length) return rowId === 'recent' || rowId === 'comics' || rowId === 'trending';
+  return labels.some((label) => label === want || label === genre || label.includes(want));
+}
+
+export function filterCatalogItems(items, filters = {}, { rowId } = {}) {
+  if (!discoverFiltersActive(filters)) return items || [];
+  const publisher = String(filters.publisher || '').toLowerCase();
+  return (items || []).filter((item) => {
+    const bounds = itemDateBounds(item);
+    if ((filters.from || filters.to) && !bounds) return false;
+    if (filters.from && bounds.end < filters.from) return false;
+    if (filters.to && bounds.start > filters.to) return false;
+    if (publisher && !itemPublishers(item).some((name) => name.toLowerCase().includes(publisher))) return false;
+    return itemMatchesGenre(item, filters.genre, rowId);
+  });
+}
+
+export function coverDateFilter(filters = {}) {
+  if (!filters.from && !filters.to) return '';
+  return `cover_date:${filters.from || '1900-01-01'}|${filters.to || '2100-12-31'}`;
+}
+
 const OL = 'https://openlibrary.org';
 const UA = { 'User-Agent': 'Thwiparr/0.1 (comic request manager; +https://openlibrary.org)' };
 const SEARCH_FIELDS = 'key,title,author_name,author_key,cover_i,first_publish_year,isbn,language,series_name,series_position,number_of_pages_median,subject,publisher';
 
-const ROW_FIELDS = 'key,title,author_name,author_key,cover_i,first_publish_year,series_name,series_position,publisher';
+const ROW_FIELDS = 'key,title,author_name,author_key,cover_i,first_publish_year,series_name,series_position,publisher,subject';
 
 const workId = (key) => String(key || '').replace(/^\/works\//, '').replace(/\/$/, '');
 const coverUrl = (id, size = 'M') => (id ? `https://covers.openlibrary.org/b/id/${id}-${size}.jpg` : '');
@@ -95,29 +171,43 @@ export async function searchCatalog(q, { limit = 24 } = {}) {
   });
 }
 
-export async function subjectBooks(subject, { limit = 18 } = {}) {
-  if (comicvine.comicvineEnabled()) return comicvine.subjectBooks(subject, { limit });
+function openLibraryQuery(subject, filters = {}) {
+  const id = String(subject || '').trim().toLowerCase().replace(/\s+/g, '_');
+  let q = `subject:comics ${id.replace(/_/g, ' ')}`;
+  if (filters.from || filters.to) {
+    q += ` first_publish_year:[${(filters.from || '0').slice(0, 4)} TO ${(filters.to || '9999').slice(0, 4)}]`;
+  }
+  if (filters.publisher) q += ` publisher:${filters.publisher}`;
+  return q;
+}
+
+export async function subjectBooks(subject, { limit = 18, filters } = {}) {
+  if (comicvine.comicvineEnabled()) return comicvine.subjectBooks(subject, { limit, filters });
   const id = String(subject || '').trim().toLowerCase().replace(/\s+/g, '_');
   if (!id) return [];
-  return cached(`subject:${id}:${limit}`, 30 * 60e3, async () => {
-    const q = `subject:comics ${id.replace(/_/g, ' ')}`;
+  const parsed = parseDiscoverFilters(filters || {});
+  const filterKey = discoverFilterKey(parsed);
+  return cached(`subject:${id}:${limit}:${filterKey}`, 30 * 60e3, async () => {
+    const q = openLibraryQuery(id, parsed);
     const d = await olFetch(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&fields=${ROW_FIELDS}`);
     const items = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id));
     if (items.length) return items;
+    if (discoverFiltersActive(parsed)) return [];
     const fallback = await ol(`/subjects/comics.json?limit=${limit}`);
     return (fallback.works || []).map(fromSubjectWork).filter((b) => b.id);
   });
 }
 
-export async function trendingBooks({ limit = 18 } = {}) {
-  if (comicvine.comicvineEnabled()) return comicvine.trendingBooks({ limit });
-  return subjectBooks('comics', { limit });
+export async function trendingBooks({ limit = 18, filters } = {}) {
+  if (comicvine.comicvineEnabled()) return comicvine.trendingBooks({ limit, filters });
+  return subjectBooks('comics', { limit, filters });
 }
 
-export function discoverPlan(genres) {
+export function discoverPlan(genres, filters = {}) {
   const first = comicvine.comicvineEnabled() ? { id: 'recent', title: 'Recent issues' } : { id: 'comics', title: 'Comics' };
   const rows = [first];
-  for (const g of genres || []) {
+  const wanted = filters.genre ? [filters.genre] : (genres || []);
+  for (const g of wanted) {
     if (rows.some((r) => r.id === g)) continue;
     const meta = GENRES.find((x) => x.id === g);
     rows.push({ id: g, title: meta?.name || String(g).replace(/_/g, ' ') });
@@ -125,16 +215,19 @@ export function discoverPlan(genres) {
   return rows;
 }
 
-export async function discoverRow(id, limit = 18) {
-  const items = id === 'recent' || id === 'comics' ? await trendingBooks({ limit }) : await subjectBooks(id, { limit });
-  return items.slice(0, limit);
+export async function discoverRow(id, limit = 18, filters = {}) {
+  const parsed = parseDiscoverFilters(filters);
+  const items = id === 'recent' || id === 'comics'
+    ? await trendingBooks({ limit, filters: parsed })
+    : await subjectBooks(id, { limit, filters: parsed });
+  return filterCatalogItems(items, parsed, { rowId: id }).slice(0, limit);
 }
 
-export async function discoverRows(genres, limit = 18) {
+export async function discoverRows(genres, limit = 18, filters = {}) {
   const rows = [];
-  for (const row of discoverPlan(genres)) {
+  for (const row of discoverPlan(genres, filters)) {
     try {
-      const items = await discoverRow(row.id, limit);
+      const items = await discoverRow(row.id, limit, filters);
       if (items.length || row.id === 'comics') rows.push({ ...row, items });
     } catch (e) {
       if (row.id === 'comics') throw e;

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fromIssue, fromVolumeHit, issueTitle, rolesOf } from '../src/comicvine.mjs';
-import { validAuthorId, validBookId, validSeriesId } from '../src/catalog.mjs';
+import { parseDiscoverFilters, validAuthorId, validBookId, validSeriesId } from '../src/catalog.mjs';
 
 test('maps a Comic Vine issue onto a catalog card', () => {
   const issue = fromIssue({
@@ -22,6 +22,7 @@ test('maps a Comic Vine issue onto a catalog card', () => {
   assert.equal(issue.writers[0], 'Stan Lee');
   assert.equal(issue.artists[0], 'Steve Ditko');
   assert.equal(issue.publisher, 'Marvel');
+  assert.equal(issue.coverDate, '1963-03-01');
   assert.equal(validBookId(issue.id), true);
 });
 
@@ -43,6 +44,11 @@ test('maps a Comic Vine volume onto a series card', () => {
   const series = fromVolumeHit({ id: 2127, name: 'The Amazing Spider-Man', count_of_issues: 100, publisher: { name: 'Marvel' }, start_year: '1963' });
   assert.equal(series.id, 'CVV2127');
   assert.equal(series.publisher, 'Marvel');
+});
+
+test('normalizes Discover year filters to full dates', () => {
+  assert.equal(parseDiscoverFilters({ from: '1999' }).from, '1999-01-01');
+  assert.equal(parseDiscoverFilters({ to: '1999' }).to, '1999-12-31');
 });
 
 test('accepts Open Library and Comic Vine ids', () => {
