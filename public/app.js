@@ -239,7 +239,7 @@ function renderRegister() {
 
 function rowsHtml(rows) {
   return rows.map((r) => `<div class="row-head"><h2>${esc(r.title)}</h2><span class="count">${r.items.length}</span></div>
-    <div class="row">${r.items.map(card).join('') || '<p class="muted">Nothing here yet.</p>'}</div>`).join('');
+    <div class="row" data-row="${esc(r.id || '')}">${r.items.map(card).join('') || '<p class="muted">Nothing here yet.</p>'}</div>`).join('');
 }
 
 function setupBanner() {
@@ -261,6 +261,7 @@ function bindSetupBanner() {
   if (skip) skip.onclick = () => {
     sessionStorage.setItem('thwiparr.wizardSkip', '1');
     if (status.library) status.library.offerWizard = false;
+    rememberDiscoverPlace();
     renderDiscover();
   };
 }
@@ -327,46 +328,114 @@ function readDiscoverFilters(form) {
 function bindDiscoverFilters() {
   const form = document.getElementById('discover-filters');
   if (!form) return;
-  const apply = () => { readDiscoverFilters(form); renderDiscover(); };
+  const apply = () => { readDiscoverFilters(form); forgetDiscoverPlace(); renderDiscover(); };
   form.onchange = apply;
   form.onsubmit = (e) => { e.preventDefault(); apply(); };
   document.getElementById('discover-clear').onclick = () => {
     discoverFilters = { from: '', to: '', publisher: '', genre: '' };
     saveDiscoverFilters();
+    forgetDiscoverPlace();
     renderDiscover();
   };
 }
 
 let discoverRun = 0;
+let discoverMem = { query: '', rows: [] };
+let discoverPlace = { query: '', y: 0, rows: {} };
+
+function rememberDiscoverPlace() {
+  const box = document.getElementById('discover-rows');
+  if (!box) return;
+  const rows = {};
+  for (const el of box.querySelectorAll('.row[data-row]')) {
+    if (el.dataset.row) rows[el.dataset.row] = el.scrollLeft;
+  }
+  discoverPlace = { query: discoverQuery(), y: window.scrollY, rows };
+}
+
+function restoreDiscoverRows(root = document) {
+  if (discoverPlace.query !== discoverQuery()) return;
+  const apply = () => {
+    for (const el of root.querySelectorAll('.row[data-row]')) {
+      const left = discoverPlace.rows[el.dataset.row];
+      if (left) el.scrollLeft = left;
+    }
+  };
+  apply();
+  requestAnimationFrame(apply);
+}
+
+function restoreDiscoverPage() {
+  if (discoverPlace.query !== discoverQuery()) return;
+  const y = discoverPlace.y || 0;
+  window.scrollTo(0, y);
+  requestAnimationFrame(() => window.scrollTo(0, y));
+}
+
+function forgetDiscoverPlace() {
+  discoverPlace = { query: '', y: 0, rows: {} };
+}
+
+function rememberDiscoverRows(rows) {
+  discoverMem = {
+    query: discoverQuery(),
+    rows: rows.map((row) => ({ ...row, items: Array.isArray(row.items) ? row.items.slice() : row.items })),
+  };
+}
+
+function paintDiscoverSlot(slot, row) {
+  slot.innerHTML = row.items
+    ? rowsHtml([row])
+    : `<div data-loading><div class="row-head"><h2>${esc(row.title)}</h2></div><p class="row-placeholder">Loading…</p></div>`;
+  if (slot.isConnected) restoreDiscoverRows(slot);
+}
+
+function paintDiscoverRows(box, rows) {
+  box.innerHTML = '';
+  const slots = rows.map((row) => {
+    const slot = document.createElement('section');
+    paintDiscoverSlot(slot, row);
+    box.append(slot);
+    return slot;
+  });
+  restoreDiscoverRows(box);
+  return slots;
+}
+
 async function renderDiscover() {
   const run = ++discoverRun;
   const banner = sessionStorage.getItem('thwiparr.wizardSkip') === '1' ? '' : setupBanner();
   if (!discoverGenres.length) discoverGenres = await api('/api/genres').catch(() => []);
   if (run !== discoverRun) return;
-  view.innerHTML = `${banner}${discoverFiltersHtml()}<div id="discover-rows"><p class="muted">Loading catalog…</p></div>`;
+  const cached = discoverMem.query === discoverQuery() ? discoverMem.rows : [];
+  view.innerHTML = `${banner}${discoverFiltersHtml()}<div id="discover-rows">${cached.length ? '' : '<p class="muted">Loading catalog…</p>'}</div>`;
   bindSetupBanner();
   bindDiscoverFilters();
   const box = document.getElementById('discover-rows');
   const live = () => run === discoverRun && box.isConnected;
+  let current = cached;
+  let slots = cached.length ? paintDiscoverRows(box, cached) : [];
+  if (cached.length) restoreDiscoverPage();
   const rows = await api(`/api/discover/rows${discoverQuery()}`);
   if (!live()) return;
-  box.innerHTML = '';
-  const slots = rows.map((row) => {
-    const slot = document.createElement('section');
-    slot.innerHTML = row.items
-      ? rowsHtml([row])
-      : `<div data-loading><div class="row-head"><h2>${esc(row.title)}</h2></div><p class="row-placeholder">Loading…</p></div>`;
-    box.append(slot);
-    return slot;
+  current = rows.map((row) => {
+    const prev = current.find((r) => r.id === row.id);
+    return row.items ? row : (prev?.items?.length ? { ...row, items: prev.items } : row);
   });
+  slots = paintDiscoverRows(box, current);
+  rememberDiscoverRows(current.filter((row) => row.items));
+  restoreDiscoverPage();
   let failure = null;
-  for (const [i, row] of rows.entries()) {
+  for (const [i, row] of current.entries()) {
     if (row.items) continue;
     try {
       const loaded = await api(`/api/discover/row${discoverQuery({ id: row.id })}`);
       if (!live()) return;
-      if (loaded.items?.length) slots[i].innerHTML = rowsHtml([loaded]);
-      else slots[i].remove();
+      if (loaded.items?.length) {
+        current[i] = loaded;
+        paintDiscoverSlot(slots[i], loaded);
+        rememberDiscoverRows(current.filter((item) => item.items));
+      } else slots[i].remove();
     } catch (err) {
       if (!live()) return;
       if (err.code === 'unauthorized') throw err;
@@ -374,6 +443,7 @@ async function renderDiscover() {
       slots[i].remove();
     }
   }
+  if (live()) restoreDiscoverPage();
   if (live() && !box.children.length) {
     box.innerHTML = failure
       ? `<p class="err">${esc(failure.message)}</p>`
@@ -1344,12 +1414,15 @@ async function doLogout() {
   await stopMatching();
   await api('/api/auth/logout', { method: 'POST', body: {} });
   status.user = null;
+  discoverMem = { query: '', rows: [] };
+  forgetDiscoverPlace();
   wizardStep = 0;
   wizardScan = null;
   await boot();
 }
 
 async function route() {
+  rememberDiscoverPlace();
   if (status.setupRequired) return renderSetup();
   if (!status.user) return renderLogin();
   setChrome(true);
